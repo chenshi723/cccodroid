@@ -1,0 +1,24 @@
+# Build tools, signed output, private settings and captured device data
+.gradle/
+build/
+local.properties
+*.apk
+*.aab
+*.idsig
+*.jks
+*.keystore
+*.pem
+*.key
+.env
+.env.*
+__pycache__/
+*.py[cod]
+.venv/
+tmp/
+*.log
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.mp4
+vscreen-state.json

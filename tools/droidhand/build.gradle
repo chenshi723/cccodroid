@@ -1,0 +1,5 @@
+// 标准 Gradle 工程入口（AGP 8.5.2 / Gradle 8.7 组合）。
+// 本机日常构建也可以用 build-apk.sh，绕过 Gradle 与 SDK build-tools 的架构问题。
+plugins {
+    id 'com.android.application' version '8.5.2' apply false
+}

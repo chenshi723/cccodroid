@@ -1,0 +1,33 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.local.droidhand'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.local.droidhand'
+        minSdk 30
+        targetSdk 34
+        versionCode 8
+        versionName '1.2.2'
+    }
+
+    buildTypes {
+        debug {
+            minifyEnabled false
+        }
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+}
+
+// 无第三方依赖：HTTP 服务用原生 ServerSocket，JSON 用系统自带 org.json。
