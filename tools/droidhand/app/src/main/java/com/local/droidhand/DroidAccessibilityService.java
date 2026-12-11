@@ -2,121 +2,300 @@ package com.local.droidhand;
 
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.AccessibilityServiceInfo;
-import android.accessibilityservice.GestureDescription;
-import android.content.ClipData;
+import android.app.KeyguardManager;
+import android.content.ActivityNotFoundException;
 import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
-import android.graphics.Path;
+import android.graphics.BitmapFactory;
 import android.graphics.Rect;
 import android.hardware.HardwareBuffer;
-import android.hardware.display.DisplayManager;
-import android.os.Bundle;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
-import android.util.DisplayMetrics;
+import android.util.Base64;
 import android.util.Log;
-import android.util.SparseArray;
 import android.view.Display;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
-import android.view.accessibility.AccessibilityWindowInfo;
 
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * DroidHand 的无障碍服务（V1.1）。
- *
- * <p>V1.1 重点解决微信/平板多窗口读不到内容的问题：
- * <ul>
- *   <li>使用 getWindows() 合并所有可见应用窗口，而不是只看 getRootInActiveWindow()。</li>
- *   <li>不再用 isVisibleToUser 丢弃节点；文字节点允许零面积（right>=left 且 bottom>=top）。</li>
- *   <li>可点击容器没有文字时，聚合子节点文字到 agg 字段，避免“外层可点、内层文字”结构丢失。</li>
- *   <li>默认过滤状态栏/输入法/自身与 cccodroid 浮窗；支持 package 指定与 raw 原始模式。</li>
- * </ul>
+ * DroidHand 无障碍服务（Wave 1/2/3 核心调度引擎）：
+ * - 多窗口采集与 Z-order 遮挡剪枝（WindowCollector）及请求级快照去重；
+ * - 全部树遍历与节点操作脱离主线程，受 TraversalGuard 深度/总量/超时/取消保护；
+ * - 动态事件订阅 arm/settle/disarm（闲时仅监听窗口切换，活跃时 50ms 节流订阅内容/文本/焦点事件）；
+ * - 按需引用计数开关 FLAG_INCLUDE_NOT_IMPORTANT_VIEWS；
+ * - 自适应截屏限频（API 31+ 默认 350ms，仅 errorCode=3 回退 1050ms，成功后恢复）；
+ * - 语义紧凑树 + SnapshotCache + observe 分级视觉回退；
+ * - 三级输入管线（ACTION_SET_TEXT -> DroidHandImeService -> 敏感剪贴板+ACTION_PASTE）与服务端 /screen/wait。
  */
 public class DroidAccessibilityService extends AccessibilityService {
 
     private static final String TAG = "DroidHand";
-    private static final String[] BLOCKED_WINDOW_PACKAGES = {
-            "com.android.systemui", "cc.fork.v4"
-    };
+    private static final long SCREENSHOT_MIN_INTERVAL_FAST_MS = 350L;
+    private static final long SCREENSHOT_MIN_INTERVAL_SLOW_MS = 1050L;
+    private static final long LAUNCH_VERIFY_POLL_MS = 800L;
+    private static final int EVENT_NOTIFICATION_TIMEOUT_MS = 50;
+    private static final int IDLE_EVENT_TYPES = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED;
+    private static final int ARMED_EVENT_TYPES = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+            | AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+            | AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
+            | AccessibilityEvent.TYPE_VIEW_FOCUSED;
 
     private static volatile DroidAccessibilityService instance;
+    private static volatile boolean active;
     private static volatile String lastEventPackage = "";
     private static volatile String lastEventClass = "";
 
+    private static final ThreadLocal<Boolean> IN_A11Y_WORKER = new ThreadLocal<>();
+    private static final AtomicLong VSCREEN_CLIPBOARD_SEQ = new AtomicLong(0L);
+
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private final ExecutorService screenshotExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService a11yExecutor = new ThreadPoolExecutor(
+            2, 2, 30L, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(8),
+            new ThreadFactory() {
+                @Override
+                public Thread newThread(Runnable r) {
+                    Thread t = new Thread(r, "droidhand-a11y");
+                    t.setDaemon(true);
+                    return t;
+                }
+            },
+            new ThreadPoolExecutor.AbortPolicy());
+    private final ExecutorService screenshotExecutor = Executors.newSingleThreadExecutor(
+            new ThreadFactory() {
+                @Override
+                public Thread newThread(Runnable r) {
+                    Thread t = new Thread(r, "droidhand-shot");
+                    t.setDaemon(true);
+                    return t;
+                }
+            });
+    private final InputController inputController = new InputController();
+    private final Object screenshotRateLock = new Object();
+    private final Set<ScreenshotWaiter> activeScreenshotWaiters =
+            Collections.synchronizedSet(new HashSet<>());
+    private final Object serviceInfoLock = new Object();
+    private final Object eventWaitLock = new Object();
+
     private long lastBridgeAttempt;
-    private static final long APP_CACHE_TTL_MS = 60000L;
-    private volatile List<AppIndex.Entry> launchableCache;
-    private volatile long launchableCacheAt;
+    private long lastScreenshotAttemptMs;
+    private volatile long currentScreenshotIntervalMs =
+            Build.VERSION.SDK_INT >= 31
+                    ? SCREENSHOT_MIN_INTERVAL_FAST_MS
+                    : SCREENSHOT_MIN_INTERVAL_SLOW_MS;
+
+    private int importantRefCount;
+    private int activeWaitRefCount;
+    private volatile long lastAnyEventAtMs;
+    private volatile long lastFocusEventAtMs;
+    private volatile String lastFocusPackage = "";
+
+    private interface A11yTask<T> {
+        T run(TraversalGuard guard) throws Exception;
+    }
+
+    private static final class ScreenshotWaiter {
+        final CountDownLatch latch = new CountDownLatch(1);
+        final AtomicBoolean abandoned = new AtomicBoolean(false);
+        final AtomicReference<Bitmap> bitmapRef = new AtomicReference<>();
+        final AtomicReference<String> failureRef = new AtomicReference<>();
+    }
+
+    public static final class TargetInfo {
+        public final String label;
+        public final Rect bounds;
+        public final boolean password;
+        public final boolean found;
+        public final int x;
+        public final int y;
+        public final String error;
+        public final JSONObject errorJson;
+
+        TargetInfo(String label, Rect bounds, boolean password) {
+            this(label, bounds, password, true,
+                    bounds != null ? bounds.centerX() : -1,
+                    bounds != null ? bounds.centerY() : -1,
+                    "", null);
+        }
+
+        TargetInfo(String label, Rect bounds, boolean password, boolean found,
+                   int x, int y, String error, JSONObject errorJson) {
+            this.label = label == null ? "" : label;
+            this.bounds = bounds == null ? null : new Rect(bounds);
+            this.password = password;
+            this.found = found;
+            this.x = x;
+            this.y = y;
+            this.error = error == null ? "" : error;
+            this.errorJson = errorJson;
+        }
+    }
+
+    public static final class CompactSnapshotOutcome {
+        public final SnapshotCache.SnapshotResult snapshot;
+        public final JSONObject error;
+
+        CompactSnapshotOutcome(SnapshotCache.SnapshotResult snapshot, JSONObject error) {
+            this.snapshot = snapshot;
+            this.error = error;
+        }
+
+        public boolean ok() {
+            return snapshot != null && error == null;
+        }
+    }
 
     public static DroidAccessibilityService getInstance() {
         return instance;
     }
 
     public static boolean isConnected() {
-        return instance != null;
+        return instance != null && active;
     }
 
     public static String lastPackageName() {
         return lastEventPackage;
     }
 
+    public static void beginRequestScope() {
+        WindowCollector.beginRequestScope();
+    }
+
+    public static void endRequestScope() {
+        WindowCollector.endRequestScope();
+    }
+
+    public static void invalidateRequestScope() {
+        WindowCollector.invalidateRequestScope();
+    }
+
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
         instance = this;
+        active = true;
         lastEventPackage = "";
         lastEventClass = "";
+        lastAnyEventAtMs = SystemClock.elapsedRealtime();
+        lastFocusEventAtMs = 0L;
+        lastFocusPackage = "";
+        AppIndex.registerReceiver(this);
         applyAccessibilityFlags();
         maybeStartBridge(true);
         Log.i(TAG, "accessibility service connected (multi-window mode)");
     }
 
-    /** 显式补全三个关键 Flag；XML 里也已声明，双保险。 */
+    /** 初始化闲时无障碍配置：默认关闭 FLAG_INCLUDE_NOT_IMPORTANT_VIEWS，设置 50ms 节流。 */
     private void applyAccessibilityFlags() {
+        synchronized (serviceInfoLock) {
+            importantRefCount = 0;
+            activeWaitRefCount = 0;
+            updateServiceInfoLocked();
+        }
+    }
+
+    private void updateServiceInfoLocked() {
         try {
             AccessibilityServiceInfo info = getServiceInfo();
             if (info == null) {
                 return;
             }
-            info.flags |= AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
-                    | AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+            int flags = info.flags;
+            flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
                     | AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
+            if (importantRefCount > 0) {
+                flags |= AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS;
+            } else {
+                flags &= ~AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS;
+            }
+            info.flags = flags;
+            info.eventTypes = activeWaitRefCount > 0 ? ARMED_EVENT_TYPES : IDLE_EVENT_TYPES;
+            info.notificationTimeout = EVENT_NOTIFICATION_TIMEOUT_MS;
             setServiceInfo(info);
         } catch (Throwable t) {
-            Log.w(TAG, "applyAccessibilityFlags failed", t);
+            Log.w(TAG, "updateServiceInfoLocked failed", t);
+        }
+    }
+
+    private void pushImportantViews() {
+        synchronized (serviceInfoLock) {
+            importantRefCount++;
+            if (importantRefCount == 1) {
+                updateServiceInfoLocked();
+            }
+        }
+    }
+
+    private void popImportantViews() {
+        synchronized (serviceInfoLock) {
+            if (importantRefCount > 0) {
+                importantRefCount--;
+                if (importantRefCount == 0) {
+                    updateServiceInfoLocked();
+                }
+            }
+        }
+    }
+
+    public void armEvents() {
+        synchronized (serviceInfoLock) {
+            activeWaitRefCount++;
+            if (activeWaitRefCount == 1) {
+                updateServiceInfoLocked();
+            }
+        }
+    }
+
+    public void disarmEvents() {
+        synchronized (serviceInfoLock) {
+            if (activeWaitRefCount > 0) {
+                activeWaitRefCount--;
+                if (activeWaitRefCount == 0) {
+                    updateServiceInfoLocked();
+                }
+            }
         }
     }
 
     /**
-     * 无障碍连上后自动拉起本地桥，解决重启后必须手动打开 DroidHand 的问题。
-     * 若系统限制后台启动前台服务，会在后续窗口事件里重试（30 秒节流）。
+     * 无障碍连上后自动拉起本地桥。
+     * 仅在致命端口绑定失败（"bind_failed"）时抑制自动重试；
+     * 若上次因后台启动前台服务受限（"fgs_restricted"）失败，允许在后续窗口事件中自愈重试。
      */
     private void maybeStartBridge(boolean force) {
         try {
@@ -132,8 +311,7 @@ public class DroidAccessibilityService extends AccessibilityService {
             if (!prefs.getBoolean(MainActivity.KEY_SERVER_ON, true)) {
                 return;
             }
-            if (!HttpBridgeService.getLastError().isEmpty()) {
-                // 上次绑定失败（例如端口被占），不要反复拉起通知，交给用户在主界面处理。
+            if ("bind_failed".equals(HttpBridgeService.lastErrorType())) {
                 return;
             }
             Intent intent = new Intent(this, HttpBridgeService.class);
@@ -149,7 +327,10 @@ public class DroidAccessibilityService extends AccessibilityService {
         if (event == null) {
             return;
         }
-        if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+        long now = SystemClock.elapsedRealtime();
+        lastAnyEventAtMs = now;
+        int type = event.getEventType();
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             CharSequence pkg = event.getPackageName();
             if (pkg != null && pkg.length() > 0) {
                 lastEventPackage = pkg.toString();
@@ -158,8 +339,16 @@ public class DroidAccessibilityService extends AccessibilityService {
             if (cls != null && cls.length() > 0) {
                 lastEventClass = cls.toString();
             }
-            // 后台启动前台服务若被系统拦过一次，用户切前台后这里会再试。
             maybeStartBridge(false);
+        } else if (type == AccessibilityEvent.TYPE_VIEW_FOCUSED) {
+            lastFocusEventAtMs = now;
+            CharSequence pkg = event.getPackageName();
+            if (pkg != null && pkg.length() > 0) {
+                lastFocusPackage = pkg.toString();
+            }
+        }
+        synchronized (eventWaitLock) {
+            eventWaitLock.notifyAll();
         }
     }
 
@@ -170,24 +359,343 @@ public class DroidAccessibilityService extends AccessibilityService {
 
     @Override
     public boolean onUnbind(Intent intent) {
+        active = false;
         if (instance == this) {
             instance = null;
+        }
+        AppIndex.unregisterReceiver(this);
+        cancelActiveScreenshots();
+        synchronized (eventWaitLock) {
+            eventWaitLock.notifyAll();
         }
         return super.onUnbind(intent);
     }
 
     @Override
     public void onDestroy() {
+        active = false;
         if (instance == this) {
             instance = null;
         }
+        AppIndex.unregisterReceiver(this);
+        cancelActiveScreenshots();
+        synchronized (eventWaitLock) {
+            eventWaitLock.notifyAll();
+        }
+        a11yExecutor.shutdownNow();
         screenshotExecutor.shutdownNow();
+        inputController.shutdown();
         super.onDestroy();
     }
 
+    private void cancelActiveScreenshots() {
+        List<ScreenshotWaiter> snapshot;
+        synchronized (activeScreenshotWaiters) {
+            snapshot = new ArrayList<>(activeScreenshotWaiters);
+            activeScreenshotWaiters.clear();
+        }
+        for (ScreenshotWaiter waiter : snapshot) {
+            waiter.abandoned.set(true);
+            waiter.failureRef.compareAndSet(null, "screenshot_service_destroyed");
+            waiter.latch.countDown();
+        }
+    }
+
+    public boolean waitForFocus(long timeoutMs) {
+        long clamped = Math.max(50L, Math.min(timeoutMs <= 0L ? 450L : timeoutMs, 5000L));
+        long startFocusAt = lastFocusEventAtMs;
+        long deadline = SystemClock.elapsedRealtime() + clamped;
+        armEvents();
+        try {
+            synchronized (eventWaitLock) {
+                while (active && lastFocusEventAtMs <= startFocusAt) {
+                    long rem = deadline - SystemClock.elapsedRealtime();
+                    if (rem <= 0L) {
+                        return false;
+                    }
+                    try {
+                        eventWaitLock.wait(Math.min(rem, 100L));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return false;
+                    }
+                }
+            }
+            return lastFocusEventAtMs > startFocusAt;
+        } finally {
+            disarmEvents();
+        }
+    }
+
+    public boolean waitForSettle(int display, long quietMs, long timeoutMs) {
+        return waitForSettle(display, quietMs, timeoutMs, 0L);
+    }
+
+    public boolean waitForSettle(int display, long quietMs, long timeoutMs, long afterSeq) {
+        long quiet = Math.max(50L, Math.min(quietMs <= 0L ? 180L : quietMs, 2000L));
+        long timeout = Math.max(100L, Math.min(timeoutMs <= 0L ? 1200L : timeoutMs, 10000L));
+        if (display > 0) {
+            try {
+                JSONObject res = VscreenManager.waitSettle(
+                        this, display, (int) quiet, (int) timeout, afterSeq);
+                return res != null && res.optBoolean("settled", res.optBoolean("ok", false));
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+        long start = SystemClock.elapsedRealtime();
+        long deadline = start + timeout;
+        armEvents();
+        try {
+            synchronized (eventWaitLock) {
+                while (active) {
+                    long now = SystemClock.elapsedRealtime();
+                    long lastEvent = Math.max(start, lastAnyEventAtMs);
+                    if (now - lastEvent >= quiet) {
+                        return true;
+                    }
+                    long rem = deadline - now;
+                    if (rem <= 0L) {
+                        return false;
+                    }
+                    long waitFor = Math.min(rem, Math.max(20L, quiet - (now - lastEvent)));
+                    try {
+                        eventWaitLock.wait(waitFor);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return false;
+                    }
+                }
+            }
+            return false;
+        } finally {
+            disarmEvents();
+        }
+    }
+
+    private static final class WindowReadiness {
+        final boolean hasWindow;
+        final boolean matchesExpected;
+        final boolean stopImmediately;
+        final String topPackage;
+
+        WindowReadiness(boolean hasWindow, boolean matchesExpected,
+                        boolean stopImmediately, String topPackage) {
+            this.hasWindow = hasWindow;
+            this.matchesExpected = matchesExpected;
+            this.stopImmediately = stopImmediately;
+            this.topPackage = topPackage == null ? "" : topPackage;
+        }
+    }
+
+    private WindowReadiness probeWindowReadiness(int display, String expectedPkg) {
+        final int targetDisplay = Math.max(0, display);
+        final String expPkg = expectedPkg == null ? "" : expectedPkg.trim();
+        final TraversalGuard guard = TraversalGuard.withTimeout(
+                TraversalGuard.DEFAULT_MAX_DEPTH, TraversalGuard.DEFAULT_MAX_VISITED, 1500L);
+        try {
+            return runA11y(g -> {
+                WindowCollector.Snapshot snapshot =
+                        WindowCollector.collect(this, targetDisplay, false, "");
+                try {
+                    if (snapshot.hasProtectedPackage() || snapshot.hostActiveOrFocused) {
+                        return new WindowReadiness(true, false, true, "");
+                    }
+                    List<WindowCollector.WindowEntry> included = snapshot.includedEntries();
+                    if (included.isEmpty()) {
+                        return new WindowReadiness(false, false, false, "");
+                    }
+                    String topPkg = WindowCollector.preferredPackage(included);
+                    boolean matches = !expPkg.isEmpty() && expPkg.equals(topPkg);
+                    return new WindowReadiness(true, matches, false, topPkg);
+                } finally {
+                    snapshot.recycle();
+                }
+            }, guard, 2000L);
+        } catch (Throwable ignored) {
+            return new WindowReadiness(false, false, false, "");
+        }
+    }
+
+    /**
+     * Activity 切换/跳转后的窗口就绪与渲染静默等待：
+     * - 副屏先按 preFrameSeq 等新帧落地并静默，避免旧帧导致 0ms 假静默；
+     * - 再轮询等待目标显示器活跃窗口就绪，消除切换瞬间的 no_active_window 竞态；
+     * - 命中受保护包/宿主窗口时立即返回，交由上层安全策略拦截。
+     */
+    public boolean waitForActivityTransition(int display, String expectedPkg, String prePkg,
+                                             long preFrameSeq, long timeoutMs) {
+        int targetDisplay = Math.max(0, display);
+        long totalTimeout = Math.max(300L, Math.min(timeoutMs <= 0L ? 1500L : timeoutMs, 5000L));
+        long start = SystemClock.elapsedRealtime();
+        long deadline = start + totalTimeout;
+        String expPkg = expectedPkg == null ? "" : expectedPkg.trim();
+        String oldPkg = prePkg == null ? "" : prePkg.trim();
+        boolean expectPkgChange = !expPkg.isEmpty() && !expPkg.equals(oldPkg);
+
+        if (targetDisplay > 0) {
+            long settleBudget = Math.min(1100L, Math.max(350L, totalTimeout - 250L));
+            if (preFrameSeq > 0L) {
+                waitForSettle(targetDisplay, 180L, settleBudget, preFrameSeq);
+            } else {
+                waitForSettle(targetDisplay, 200L, Math.min(700L, settleBudget), 0L);
+            }
+        } else {
+            long settleBudget = Math.min(800L, Math.max(300L, totalTimeout - 300L));
+            waitForSettle(0, 200L, settleBudget, 0L);
+        }
+
+        armEvents();
+        try {
+            while (active) {
+                WindowCollector.invalidateRequestScope();
+                WindowReadiness readiness = probeWindowReadiness(targetDisplay, expPkg);
+                if (readiness.stopImmediately) {
+                    return true;
+                }
+                long now = SystemClock.elapsedRealtime();
+                if (readiness.hasWindow) {
+                    if (!expectPkgChange || readiness.matchesExpected) {
+                        return true;
+                    }
+                    if (!oldPkg.isEmpty() && !oldPkg.equals(readiness.topPackage)
+                            && (now - start) >= 350L) {
+                        return true;
+                    }
+                }
+                long rem = deadline - now;
+                if (rem <= 0L) {
+                    return readiness.hasWindow;
+                }
+                synchronized (eventWaitLock) {
+                    try {
+                        eventWaitLock.wait(Math.min(rem, 80L));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return readiness.hasWindow;
+                    }
+                }
+            }
+            return false;
+        } finally {
+            disarmEvents();
+        }
+    }
+
+    /**
+     * IME commitText 后的渲染静默等待：
+     * - 副屏按 commit 前记录的 preFrameSeq 等待至少 1 帧新画面落地并静默 220ms（兼顾搜索联想防抖与 500ms 光标闪烁）；
+     * - 主屏等待文本/内容无障碍事件或最小渲染窗口后静默，确保紧随其后的 observation 拿到新文本画面。
+     */
+    private boolean waitAfterImeCommit(int display, long preFrameSeq, long preEventAt,
+                                       boolean submit) {
+        int targetDisplay = Math.max(0, display);
+        long quietMs = 220L;
+        if (targetDisplay > 0) {
+            long budget = submit ? 1500L : 1100L;
+            if (preFrameSeq > 0L) {
+                return waitForSettle(targetDisplay, quietMs, budget, preFrameSeq);
+            }
+            try {
+                Thread.sleep(200L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+            return waitForSettle(targetDisplay, 200L, 800L, 0L);
+        }
+
+        long timeout = submit ? 1400L : 1000L;
+        long minFallbackMs = 260L;
+        long start = SystemClock.elapsedRealtime();
+        long deadline = start + timeout;
+        armEvents();
+        try {
+            synchronized (eventWaitLock) {
+                while (active) {
+                    long now = SystemClock.elapsedRealtime();
+                    boolean sawEvent = lastAnyEventAtMs > preEventAt;
+                    if (sawEvent) {
+                        long quietFor = now - lastAnyEventAtMs;
+                        if (quietFor >= quietMs) {
+                            return true;
+                        }
+                        long rem = deadline - now;
+                        if (rem <= 0L) {
+                            return false;
+                        }
+                        try {
+                            eventWaitLock.wait(Math.min(rem, Math.max(20L, quietMs - quietFor)));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            return false;
+                        }
+                    } else {
+                        long elapsed = now - start;
+                        if (elapsed >= minFallbackMs) {
+                            return true;
+                        }
+                        long rem = Math.min(deadline - now, minFallbackMs - elapsed);
+                        if (rem <= 0L) {
+                            return true;
+                        }
+                        try {
+                            eventWaitLock.wait(Math.min(rem, 60L));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            return false;
+                        }
+                    }
+                }
+            }
+            return false;
+        } finally {
+            disarmEvents();
+        }
+    }
+
     // ------------------------------------------------------------------
-    // 主线程调度
+    // 后台执行器调度（脱主线程 + 请求级快照去重）
     // ------------------------------------------------------------------
+
+    private <T> T runA11y(A11yTask<T> task, TraversalGuard guard, long timeoutMs) throws Exception {
+        if (Boolean.TRUE.equals(IN_A11Y_WORKER.get())) {
+            return task.run(guard);
+        }
+        Future<T> future;
+        try {
+            future = a11yExecutor.submit(() -> {
+                IN_A11Y_WORKER.set(Boolean.TRUE);
+                WindowCollector.beginRequestScope();
+                try {
+                    return task.run(guard);
+                } finally {
+                    WindowCollector.endRequestScope();
+                    IN_A11Y_WORKER.remove();
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            throw new IllegalStateException("a11y_busy");
+        }
+        try {
+            return future.get(timeoutMs, TimeUnit.MILLISECONDS);
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof Exception) {
+                throw (Exception) cause;
+            }
+            throw new RuntimeException(cause);
+        } catch (TimeoutException e) {
+            guard.cancel();
+            future.cancel(true);
+            throw new IllegalStateException("a11y_timeout");
+        } catch (InterruptedException e) {
+            guard.cancel();
+            future.cancel(true);
+            Thread.currentThread().interrupt();
+            throw e;
+        }
+    }
 
     private <T> T runOnMain(Callable<T> callable, long timeoutMs) throws Exception {
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -209,348 +717,973 @@ public class DroidAccessibilityService extends AccessibilityService {
         }
     }
 
-    private JSONArray screenSizeJson() {
-        return screenSizeJson(0);
-    }
-
-    private JSONArray screenSizeJson(int displayId) {
-        try {
-            DisplayManager manager = (DisplayManager) getSystemService(DISPLAY_SERVICE);
-            if (manager != null) {
-                Display display = manager.getDisplay(
-                        displayId > 0 ? displayId : Display.DEFAULT_DISPLAY);
-                if (display != null) {
-                    DisplayMetrics metrics = new DisplayMetrics();
-                    display.getRealMetrics(metrics);
-                    return new JSONArray().put(metrics.widthPixels).put(metrics.heightPixels);
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        DisplayMetrics metrics = getResources().getDisplayMetrics();
-        return new JSONArray().put(metrics.widthPixels).put(metrics.heightPixels);
-    }
-
     // ------------------------------------------------------------------
-    // 窗口清单：getWindows() 合并 + 默认过滤
+    // 冻结安全接口（SPEC §1.3 & §4.3）
     // ------------------------------------------------------------------
 
-    private static final class WindowEntry {
-        final int id;
-        final String packageName;
-        final int type;
-        final int layer;
-        final boolean active;
-        final boolean focused;
-        final Rect bounds;
-        final AccessibilityNodeInfo root;
-        final String exclusion;
-        final int displayId;
-
-        WindowEntry(int id, String packageName, int type, int layer, boolean active,
-                    boolean focused, Rect bounds, AccessibilityNodeInfo root, String exclusion,
-                    int displayId) {
-            this.id = id;
-            this.packageName = packageName == null ? "" : packageName;
-            this.type = type;
-            this.layer = layer;
-            this.active = active;
-            this.focused = focused;
-            this.bounds = new Rect(bounds);
-            this.root = root;
-            this.exclusion = exclusion;
-            this.displayId = displayId;
+    private static JSONObject safetyFailure(Throwable t) {
+        if (t instanceof InterruptedException) {
+            Thread.currentThread().interrupt();
+            return Json.error("safety_check_failed");
         }
-
-        boolean included() {
-            return exclusion == null && root != null;
+        if (t instanceof TraversalGuard.TraversalAbortedException
+                && "timeout".equals(t.getMessage())) {
+            return Json.error("a11y_timeout");
         }
+        String msg = t == null ? null : t.getMessage();
+        if ("a11y_busy".equals(msg)) {
+            return Json.error("a11y_busy");
+        }
+        if ("a11y_timeout".equals(msg)) {
+            return Json.error("a11y_timeout");
+        }
+        return Json.error("safety_check_failed");
     }
 
-    private static final class NodeMatch {
-        final AccessibilityNodeInfo node;
-        final int windowId;
-        final String packageName;
-
-        NodeMatch(AccessibilityNodeInfo node, int windowId, String packageName) {
-            this.node = node;
-            this.windowId = windowId;
-            this.packageName = packageName == null ? "" : packageName;
+    private static JSONObject mapA11yException(Throwable t) {
+        if (t instanceof InterruptedException) {
+            Thread.currentThread().interrupt();
+            return Json.error("a11y_interrupted");
         }
-    }
-
-    private List<WindowEntry> collectWindowEntries(boolean raw, String packageFilter) {
-        return collectWindowEntries(0, raw, packageFilter);
-    }
-
-    private List<WindowEntry> collectWindowEntries(int display, boolean raw,
-                                                   String packageFilter) {
-        List<WindowEntry> entries = new ArrayList<>();
-        Set<Integer> seenIds = new HashSet<>();
-        List<AccessibilityWindowInfo> windows = null;
-        if (display > 0) {
-            windows = windowsOnDisplay(display);
-        } else {
-            try {
-                windows = getWindows();
-            } catch (Throwable t) {
-                Log.w(TAG, "getWindows failed", t);
-            }
+        if (t instanceof TraversalGuard.TraversalAbortedException) {
+            return "timeout".equals(t.getMessage())
+                    ? Json.error("a11y_timeout")
+                    : Json.error("a11y_busy");
         }
-
-        if (windows == null || windows.isEmpty()) {
-            if (display > 0) {
-                return entries;
-            }
-            AccessibilityNodeInfo root = null;
-            try {
-                root = getRootInActiveWindow();
-            } catch (Throwable ignored) {
-            }
-            if (root == null) {
-                return entries;
-            }
-            int id = root.getWindowId();
-            Rect bounds = new Rect();
-            root.getBoundsInScreen(bounds);
-            String pkg = str(root.getPackageName());
-            String reason = windowExclusionReason(raw, packageFilter,
-                    AccessibilityWindowInfo.TYPE_APPLICATION, pkg, bounds, root);
-            if (reason != null) {
-                root.recycle();
-                root = null;
-            }
-            entries.add(new WindowEntry(id, pkg, AccessibilityWindowInfo.TYPE_APPLICATION,
-                    0, true, true, bounds, root, reason, 0));
-            return entries;
+        String msg = t == null ? null : t.getMessage();
+        if ("a11y_busy".equals(msg)) {
+            return Json.error("a11y_busy");
         }
-
-        for (AccessibilityWindowInfo window : windows) {
-            if (window == null) {
-                continue;
-            }
-            try {
-                int id = window.getId();
-                if (!seenIds.add(id)) {
-                    continue;
-                }
-                int type = window.getType();
-                int layer = window.getLayer();
-                boolean active = window.isActive();
-                boolean focused = window.isFocused();
-                int windowDisplay = display;
-                try {
-                    windowDisplay = window.getDisplayId();
-                } catch (Throwable ignored) {
-                }
-                // 主屏模式只接受 display 0 的窗口；raw 保留全部用于排查。
-                if (display == 0 && !raw && windowDisplay != 0) {
-                    continue;
-                }
-                Rect bounds = new Rect();
-                window.getBoundsInScreen(bounds);
-
-                AccessibilityNodeInfo root = null;
-                String pkg = "";
-                try {
-                    root = window.getRoot();
-                    if (root != null) {
-                        pkg = str(root.getPackageName());
-                    }
-                } catch (Throwable t) {
-                    root = null;
-                }
-                String reason = windowExclusionReason(raw, packageFilter, type, pkg, bounds, root);
-                if (reason != null && root != null) {
-                    root.recycle();
-                    root = null;
-                }
-                entries.add(new WindowEntry(id, pkg, type, layer, active, focused,
-                        bounds, root, reason, windowDisplay));
-            } catch (Throwable t) {
-                Log.w(TAG, "window snapshot failed", t);
-            } finally {
-                try {
-                    window.recycle();
-                } catch (Throwable ignored) {
-                }
-            }
-        }
-
-        Collections.sort(entries, (a, b) -> {
-            if (a.layer != b.layer) {
-                return Integer.compare(b.layer, a.layer);
-            }
-            if (a.focused != b.focused) {
-                return a.focused ? -1 : 1;
-            }
-            if (a.active != b.active) {
-                return a.active ? -1 : 1;
-            }
-            return Integer.compare(b.id, a.id);
-        });
-        return entries;
-    }
-
-    /** 取指定虚拟屏的窗口列表；其他显示的窗口对象在这里统一回收。 */
-    private List<AccessibilityWindowInfo> windowsOnDisplay(int display) {
-        SparseArray<List<AccessibilityWindowInfo>> all = null;
-        try {
-            all = getWindowsOnAllDisplays();
-        } catch (Throwable t) {
-            Log.w(TAG, "getWindowsOnAllDisplays failed", t);
-        }
-        if (all == null) {
-            return null;
-        }
-        List<AccessibilityWindowInfo> result = null;
-        for (int i = 0; i < all.size(); i++) {
-            List<AccessibilityWindowInfo> list = all.valueAt(i);
-            if (all.keyAt(i) == display) {
-                result = list;
-                continue;
-            }
-            if (list == null) {
-                continue;
-            }
-            for (AccessibilityWindowInfo window : list) {
-                if (window != null) {
-                    try {
-                        window.recycle();
-                    } catch (Throwable ignored) {
-                    }
-                }
-            }
-        }
-        return result;
-    }
-
-    private String windowExclusionReason(boolean raw, String packageFilter, int type,
-                                         String pkg, Rect bounds, AccessibilityNodeInfo root) {
-        if (root == null) {
-            return "root_unavailable";
-        }
-        if (raw) {
-            return null;
-        }
-        if (packageFilter != null && !packageFilter.isEmpty()) {
-            return packageFilter.equals(pkg) ? null : "package_filter_mismatch";
-        }
-        boolean ordered = bounds.right >= bounds.left && bounds.bottom >= bounds.top;
-        if (!ordered || bounds.width() <= 0 || bounds.height() <= 0) {
-            return "empty_bounds";
-        }
-        if (type != AccessibilityWindowInfo.TYPE_APPLICATION) {
-            if (type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
-                return "input_method";
-            }
-            if (type == AccessibilityWindowInfo.TYPE_SYSTEM) {
-                return "system_window";
-            }
-            return "window_type_" + type;
-        }
-        if (pkg.isEmpty()) {
-            return "empty_package";
-        }
-        if (pkg.equals(getPackageName())) {
-            return "own_package";
-        }
-        for (String blocked : BLOCKED_WINDOW_PACKAGES) {
-            if (blocked.equals(pkg)) {
-                return "blocked_package";
-            }
+        if ("a11y_timeout".equals(msg)) {
+            return Json.error("a11y_timeout");
         }
         return null;
     }
 
-    private static List<WindowEntry> includedEntries(List<WindowEntry> entries) {
-        List<WindowEntry> result = new ArrayList<>();
-        for (WindowEntry entry : entries) {
-            if (entry.included()) {
-                result.add(entry);
-            }
+    public JSONObject checkActionSafety(int display, int x, int y) {
+        final int targetDisplay = Math.max(0, display);
+        TraversalGuard guard = TraversalGuard.withTimeout(
+                TraversalGuard.DEFAULT_MAX_DEPTH,
+                TraversalGuard.DEFAULT_MAX_VISITED, 4000L);
+        try {
+            return runA11y(
+                    g -> WindowCollector.checkActionSafety(this, targetDisplay, x, y),
+                    guard, 4500L);
+        } catch (Throwable t) {
+            Log.w(TAG, "checkActionSafety failed", t);
+            return safetyFailure(t);
         }
-        return result;
     }
 
-    private static void recycleEntries(List<WindowEntry> entries) {
-        for (WindowEntry entry : entries) {
-            if (entry.root != null) {
+    public JSONObject checkScreenshotSafety(int display) {
+        final int targetDisplay = Math.max(0, display);
+        TraversalGuard guard = TraversalGuard.withTimeout(
+                TraversalGuard.DEFAULT_MAX_DEPTH,
+                TraversalGuard.DEFAULT_MAX_VISITED, 4000L);
+        try {
+            return runA11y(
+                    g -> WindowCollector.checkScreenshotSafety(this, targetDisplay),
+                    guard, 4500L);
+        } catch (Throwable t) {
+            Log.w(TAG, "checkScreenshotSafety failed", t);
+            return safetyFailure(t);
+        }
+    }
+
+    public JSONObject checkPasswordSafety(int display, int x, int y, String packageFilter,
+                                            boolean raw) {
+        if (x < 0 || y < 0) {
+            return null;
+        }
+        final int targetDisplay = Math.max(0, display);
+        final boolean rawMode = raw;
+        final TraversalGuard guard = TraversalGuard.withTimeout(
+                TraversalGuard.DEFAULT_MAX_DEPTH,
+                rawMode ? TraversalGuard.DEFAULT_RAW_MAX_VISITED
+                        : TraversalGuard.DEFAULT_MAX_VISITED,
+                4000L);
+        try {
+            Boolean isPassword = runA11y(g -> {
+                WindowCollector.Snapshot snapshot =
+                        WindowCollector.collect(this, targetDisplay, rawMode, "");
                 try {
-                    entry.root.recycle();
+                    return InputController.isPasswordAt(snapshot.includedEntries(), x, y, g);
+                } finally {
+                    snapshot.recycle();
+                }
+            }, guard, 4500L);
+            if (isPassword == null) {
+                return Json.error("safety_check_failed");
+            }
+            return isPassword ? Json.error("password_field_refused") : null;
+        } catch (Throwable t) {
+            Log.w(TAG, "checkPasswordSafety failed", t);
+            return safetyFailure(t);
+        }
+    }
+
+    public boolean isPasswordAt(int display, int x, int y, String packageFilter, boolean raw) {
+        if (x < 0 || y < 0) {
+            return false;
+        }
+        return checkPasswordSafety(display, x, y, packageFilter, raw) != null;
+    }
+
+    // ------------------------------------------------------------------
+    // 语义快照、Ref 解析与 L2 目标文本解析
+    // ------------------------------------------------------------------
+
+    public SnapshotCache.ResolvedRef resolveElementRef(int display, String ref,
+                                                       long expectedRev, String expectedSig) {
+        return SnapshotCache.resolve(Math.max(0, display), ref, expectedRev, expectedSig);
+    }
+
+    public TargetInfo resolveTargetByText(int display, String textQuery, String descQuery,
+                                            boolean exact, String packageFilter, boolean raw) {
+        return resolveTargetByText(display, textQuery, descQuery, exact, 0, packageFilter, raw);
+    }
+
+    public TargetInfo resolveTargetByText(int display, String textQuery, String descQuery,
+                                            boolean exact, int index, String packageFilter,
+                                            boolean raw) {
+        String q = textQuery != null ? textQuery.trim() : "";
+        if (q.isEmpty() && descQuery != null) {
+            q = descQuery.trim();
+        }
+        if (q.isEmpty()) {
+            return new TargetInfo("", null, false, false, -1, -1, "", null);
+        }
+        final String query = q;
+        final int targetDisplay = Math.max(0, display);
+        final String filter = packageFilter == null ? "" : packageFilter.trim();
+        final int wantedIndex = Math.max(0, index);
+        final TraversalGuard guard = TraversalGuard.withTimeout(
+                TraversalGuard.DEFAULT_MAX_DEPTH,
+                raw ? TraversalGuard.DEFAULT_RAW_MAX_VISITED
+                        : TraversalGuard.DEFAULT_MAX_VISITED,
+                4000L);
+        try {
+            return runA11y(g -> {
+                WindowCollector.Snapshot snapshot =
+                        WindowCollector.collect(this, targetDisplay, raw, filter);
+                List<TreeWalker.NodeMatch> matches = new ArrayList<>();
+                try {
+                    JSONObject safety = snapshot.checkActionSafety(-1, -1);
+                    if (safety != null) {
+                        SnapshotCache.clear(targetDisplay);
+                        return new TargetInfo("", null, false, false, -1, -1,
+                                safety.optString("error", "protected_package_blocked"), safety);
+                    }
+                    List<WindowCollector.WindowEntry> included = snapshot.includedEntries();
+                    if (included.isEmpty()) {
+                        return new TargetInfo("", null, false, false, -1, -1, "", null);
+                    }
+                    for (WindowCollector.WindowEntry entry : included) {
+                        TreeWalker.collectFromRoot(
+                                entry, query, exact, raw, matches, 100, g);
+                        if (matches.size() >= 100) {
+                            break;
+                        }
+                    }
+                    if (wantedIndex >= matches.size()) {
+                        return new TargetInfo("", null, false, false, -1, -1, "", null);
+                    }
+                    TreeWalker.NodeMatch match = matches.get(wantedIndex);
+                    AccessibilityNodeInfo node = match.node;
+                    Rect bounds = new Rect();
+                    node.getBoundsInScreen(bounds);
+                    boolean pwd = false;
+                    try {
+                        pwd = node.isPassword();
+                    } catch (Throwable ignored) {
+                    }
+                    String label = pwd ? "[PASSWORD]" : TreeWalker.trim(safeNodeText(node), 300);
+                    if (!pwd && label.isEmpty()) {
+                        label = TreeWalker.trim(safeNodeDesc(node), 300);
+                    }
+                    if (!pwd && label.isEmpty()) {
+                        label = TreeWalker.aggregateChildText(node, 1, 100, g);
+                    }
+                    Rect actionBounds = new Rect(bounds);
+                    if (!node.isClickable()) {
+                        AccessibilityNodeInfo anc = InputController.clickableAncestor(node, false);
+                        if (anc != null) {
+                            try {
+                                Rect ancBounds = new Rect();
+                                anc.getBoundsInScreen(ancBounds);
+                                if (ancBounds.width() > 0 && ancBounds.height() > 0) {
+                                    actionBounds.set(ancBounds);
+                                }
+                                if (!pwd && anc.isPassword()) {
+                                    pwd = true;
+                                    label = "[PASSWORD]";
+                                }
+                                if (!pwd && label.isEmpty()) {
+                                    label = TreeWalker.trim(safeNodeText(anc), 300);
+                                    if (label.isEmpty()) {
+                                        label = TreeWalker.trim(safeNodeDesc(anc), 300);
+                                    }
+                                }
+                            } finally {
+                                WindowCollector.safeRecycle(anc);
+                            }
+                        }
+                    }
+                    int cx = InputController.clampX(actionBounds.centerX(), snapshot.screenWidth);
+                    int cy = InputController.clampY(actionBounds.centerY(), snapshot.screenHeight);
+                    JSONObject coordSafety = snapshot.checkActionSafety(cx, cy);
+                    if (coordSafety != null) {
+                        return new TargetInfo(label, actionBounds, pwd, true, cx, cy,
+                                coordSafety.optString("error", "protected_package_blocked"),
+                                coordSafety);
+                    }
+                    return new TargetInfo(label, actionBounds, pwd, true, cx, cy, "", null);
+                } finally {
+                    TreeWalker.recycleMatches(matches);
+                    snapshot.recycle();
+                }
+            }, guard, 4500L);
+        } catch (Throwable t) {
+            JSONObject mapped = safetyFailure(t);
+            return new TargetInfo("", null, false, false, -1, -1,
+                    mapped.optString("error", "safety_check_failed"), mapped);
+        }
+    }
+
+    static boolean isWebViewLikePackage(String pkg) {
+        if (pkg == null || pkg.isEmpty()) {
+            return false;
+        }
+        String lower = pkg.trim().toLowerCase(Locale.ROOT);
+        return lower.contains("chrome")
+                || lower.contains("browser")
+                || lower.contains("webview")
+                || lower.contains("firefox")
+                || lower.contains("fenix")
+                || lower.contains("emmx")
+                || lower.contains("edge")
+                || lower.contains("opera")
+                || lower.contains("brave")
+                || lower.contains("quark")
+                || lower.contains("ucmobile")
+                || lower.contains("duckduckgo")
+                || lower.contains("kiwibrowser")
+                || lower.contains("vivaldi")
+                || "mark.via".equals(lower)
+                || lower.startsWith("mark.via.");
+    }
+
+    static boolean isValidAnchor(String anchor) {
+        if (anchor == null || anchor.isEmpty()) {
+            return true;
+        }
+        switch (anchor.trim().toLowerCase(Locale.ROOT)) {
+            case "center":
+            case "left":
+            case "right":
+            case "top":
+            case "bottom":
+            case "a11y":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /**
+     * 按 anchor 在节点外框内解析落点坐标：
+     * - center/a11y：外框中心；
+     * - left/right：避开边缘的左/右文字热区（适配宽行网页按钮）；
+     * - top/bottom：避开边缘的上/下热区。
+     */
+    static int[] resolveAnchorPoint(Rect bounds, String anchor, int screenW, int screenH) {
+        if (bounds == null) {
+            return new int[]{-1, -1};
+        }
+        int w = Math.max(1, bounds.width());
+        int h = Math.max(1, bounds.height());
+        int x = bounds.centerX();
+        int y = bounds.centerY();
+        String mode = anchor == null ? "" : anchor.trim().toLowerCase(Locale.ROOT);
+        if ("left".equals(mode)) {
+            int inset = Math.min(Math.max(16, w / 6), Math.max(1, w / 2));
+            x = bounds.left + inset;
+        } else if ("right".equals(mode)) {
+            int inset = Math.min(Math.max(16, w / 6), Math.max(1, w / 2));
+            x = bounds.right - inset;
+        } else if ("top".equals(mode)) {
+            int inset = Math.min(Math.max(12, h / 5), Math.max(1, h / 2));
+            y = bounds.top + inset;
+        } else if ("bottom".equals(mode)) {
+            int inset = Math.min(Math.max(12, h / 5), Math.max(1, h / 2));
+            y = bounds.bottom - inset;
+        }
+        int maxX = Math.max(bounds.left, bounds.right - 1);
+        int maxY = Math.max(bounds.top, bounds.bottom - 1);
+        x = Math.max(bounds.left, Math.min(x, maxX));
+        y = Math.max(bounds.top, Math.min(y, maxY));
+        if (screenW > 0) {
+            x = InputController.clampX(x, screenW);
+        }
+        if (screenH > 0) {
+            y = InputController.clampY(y, screenH);
+        }
+        return new int[]{x, y};
+    }
+
+    /**
+     * 通过无障碍 ACTION_CLICK / ACTION_LONG_CLICK 直接点击 @eN 对应节点（适配整行宽框网页控件）；
+     * 若节点未找到或系统动作返回 false，返回 null 供上层无感回退坐标触摸。
+     */
+    public JSONObject clickElementByRefA11y(int display, SnapshotCache.SnapshotEntry entry,
+                                            boolean longPress) throws Exception {
+        if (entry == null) {
+            return null;
+        }
+        final int targetDisplay = Math.max(0, display);
+        final TraversalGuard guard = TraversalGuard.withTimeout(
+                TraversalGuard.DEFAULT_MAX_DEPTH,
+                TraversalGuard.DEFAULT_MAX_VISITED, 3500L);
+        try {
+            return runA11y(g -> {
+                WindowCollector.Snapshot snapshot =
+                        WindowCollector.collect(this, targetDisplay, false, "");
+                AccessibilityNodeInfo best = null;
+                try {
+                    JSONObject safety = snapshot.checkActionSafety(entry.centerX, entry.centerY);
+                    if (safety != null) {
+                        SnapshotCache.clear(targetDisplay);
+                        return safety;
+                    }
+                    AccessibilityNodeInfo[] bestHolder = new AccessibilityNodeInfo[1];
+                    int[] bestScore = new int[]{0};
+                    List<WindowCollector.WindowEntry> included = snapshot.includedEntries();
+                    // 优先匹配相同 windowId，再兜底其余窗口
+                    for (int pass = 0; pass < 2; pass++) {
+                        for (WindowCollector.WindowEntry win : included) {
+                            boolean sameWin = (win.id == entry.windowId);
+                            if ((pass == 0 && !sameWin) || (pass == 1 && sameWin)) {
+                                continue;
+                            }
+                            findNodeForEntry(win.root, entry, longPress, g, 0,
+                                    bestHolder, bestScore);
+                        }
+                        if (bestHolder[0] != null) {
+                            break;
+                        }
+                    }
+                    best = bestHolder[0];
+                    if (best == null) {
+                        return null;
+                    }
+                    if (best.isPassword()) {
+                        return Json.error("password_field_refused");
+                    }
+                    Rect liveBounds = new Rect();
+                    best.getBoundsInScreen(liveBounds);
+                    JSONObject coordSafety = snapshot.checkActionSafety(
+                            liveBounds.centerX(), liveBounds.centerY());
+                    if (coordSafety != null) {
+                        SnapshotCache.clear(targetDisplay);
+                        return coordSafety;
+                    }
+                    boolean done = false;
+                    String method = "";
+                    if (longPress && best.isLongClickable()) {
+                        done = best.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK);
+                        method = "a11y_ref_long_click";
+                    } else if (!longPress && best.isClickable()) {
+                        done = best.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                        method = "a11y_ref_click";
+                    }
+                    if (!done) {
+                        AccessibilityNodeInfo anc = InputController.clickableAncestor(best, longPress);
+                        if (anc != null) {
+                            try {
+                                if (anc.isPassword()) {
+                                    return Json.error("password_field_refused");
+                                }
+                                done = anc.performAction(longPress
+                                        ? AccessibilityNodeInfo.ACTION_LONG_CLICK
+                                        : AccessibilityNodeInfo.ACTION_CLICK);
+                                method = "a11y_ref_ancestor_click";
+                            } finally {
+                                WindowCollector.safeRecycle(anc);
+                            }
+                        }
+                    }
+                    if (!done) {
+                        return null;
+                    }
+                    WindowCollector.invalidateRequestScope();
+                    JSONObject ok = Json.ok();
+                    ok.put("method", method);
+                    ok.put("display", targetDisplay);
+                    ok.put("ref", entry.ref);
+                    ok.put("anchor", "a11y");
+                    ok.put("center", new JSONArray().put(liveBounds.centerX()).put(liveBounds.centerY()));
+                    return ok;
+                } finally {
+                    WindowCollector.safeRecycle(best);
+                    snapshot.recycle();
+                }
+            }, guard, 4000L);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static void findNodeForEntry(AccessibilityNodeInfo node,
+                                         SnapshotCache.SnapshotEntry entry,
+                                         boolean longPress, TraversalGuard guard, int depth,
+                                         AccessibilityNodeInfo[] bestHolder, int[] bestScore) {
+        if (node == null || !guard.checkAndEnter(depth)) {
+            return;
+        }
+        try {
+            if (node.isVisibleToUser()) {
+                Rect b = new Rect();
+                node.getBoundsInScreen(b);
+                if (b.width() > 0 && b.height() > 0) {
+                    int dx = Math.abs(b.left - entry.bounds.left)
+                            + Math.abs(b.right - entry.bounds.right);
+                    int dy = Math.abs(b.top - entry.bounds.top)
+                            + Math.abs(b.bottom - entry.bounds.bottom);
+                    if (dx <= 10 && dy <= 10) {
+                        int score = 120 - (dx + dy);
+                        String txt = TreeWalker.trim(safeNodeText(node), 120);
+                        String desc = TreeWalker.trim(safeNodeDesc(node), 120);
+                        if (!entry.label.isEmpty()
+                                && (entry.label.equals(txt) || entry.label.equals(desc))) {
+                            score += 40;
+                        }
+                        CharSequence cls = node.getClassName();
+                        if (!entry.className.isEmpty() && cls != null
+                                && entry.className.equals(cls.toString())) {
+                            score += 20;
+                        }
+                        if ((longPress && node.isLongClickable())
+                                || (!longPress && node.isClickable())) {
+                            score += 15;
+                        }
+                        if (score > bestScore[0]) {
+                            WindowCollector.safeRecycle(bestHolder[0]);
+                            bestHolder[0] = AccessibilityNodeInfo.obtain(node);
+                            bestScore[0] = score;
+                        }
+                    }
+                }
+            }
+            int children = node.getChildCount();
+            for (int i = 0; i < children; i++) {
+                guard.throwIfCancelled();
+                AccessibilityNodeInfo child = null;
+                try {
+                    child = node.getChild(i);
+                    if (child != null) {
+                        findNodeForEntry(child, entry, longPress, guard, depth + 1,
+                                bestHolder, bestScore);
+                    }
+                } catch (TraversalGuard.TraversalAbortedException abort) {
+                    throw abort;
                 } catch (Throwable ignored) {
+                } finally {
+                    WindowCollector.safeRecycle(child);
+                }
+            }
+        } catch (TraversalGuard.TraversalAbortedException abort) {
+            throw abort;
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public String resolveTargetLabelAt(int display, int x, int y, String ref) {
+        TargetInfo info = resolveTargetAt(display, x, y, ref);
+        return info != null ? info.label : "";
+    }
+
+    public TargetInfo resolveTargetAt(int display, int x, int y, String ref) {
+        final int targetDisplay = Math.max(0, display);
+        if (ref != null && !ref.trim().isEmpty()) {
+            SnapshotCache.ResolvedRef resolved =
+                    SnapshotCache.resolve(targetDisplay, ref, 0L, null);
+            if (resolved.ok && resolved.entry != null) {
+                String lbl = resolved.entry.password ? "[PASSWORD]" : resolved.entry.label;
+                return new TargetInfo(lbl, resolved.entry.bounds, resolved.entry.password);
+            }
+        }
+        if (x < 0 || y < 0) {
+            return null;
+        }
+        SnapshotCache.DisplaySnapshot cached = SnapshotCache.getSnapshot(targetDisplay);
+        if (cached != null) {
+            SnapshotCache.SnapshotEntry best = null;
+            long bestArea = Long.MAX_VALUE;
+            for (SnapshotCache.SnapshotEntry entry : cached.nodes) {
+                if (entry != null && entry.bounds.contains(x, y)) {
+                    long area = (long) Math.max(1, entry.bounds.width())
+                            * Math.max(1, entry.bounds.height());
+                    if (area < bestArea || (area == bestArea && entry.actionable)) {
+                        bestArea = area;
+                        best = entry;
+                    }
+                }
+            }
+            if (best != null && !best.label.isEmpty()) {
+                return new TargetInfo(best.password ? "[PASSWORD]" : best.label,
+                        best.bounds, best.password);
+            }
+        }
+        try {
+            TraversalGuard guard = TraversalGuard.withTimeout(
+                    TraversalGuard.DEFAULT_MAX_DEPTH,
+                    TraversalGuard.DEFAULT_MAX_VISITED, 2500L);
+            return runA11y(g -> {
+                WindowCollector.Snapshot snapshot =
+                        WindowCollector.collect(this, targetDisplay, false, "");
+                try {
+                    if (snapshot.hasProtectedPackage() || snapshot.hostActiveOrFocused) {
+                        return null;
+                    }
+                    TargetInfo bestInfo = null;
+                    long bestArea = Long.MAX_VALUE;
+                    for (WindowCollector.WindowEntry entry : snapshot.includedEntries()) {
+                        TargetInfo cand = findDeepestTargetAt(
+                                entry.root, x, y, g, 0, bestArea);
+                        if (cand != null && cand.bounds != null) {
+                            long area = (long) Math.max(1, cand.bounds.width())
+                                    * Math.max(1, cand.bounds.height());
+                            if (area <= bestArea) {
+                                bestArea = area;
+                                bestInfo = cand;
+                            }
+                        }
+                    }
+                    return bestInfo;
+                } finally {
+                    snapshot.recycle();
+                }
+            }, guard, 3000L);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static TargetInfo findDeepestTargetAt(AccessibilityNodeInfo node, int x, int y,
+                                                    TraversalGuard guard, int depth,
+                                                    long currentBestArea) {
+        if (node == null || !guard.checkAndEnter(depth)) {
+            return null;
+        }
+        Rect bounds = new Rect();
+        try {
+            node.getBoundsInScreen(bounds);
+        } catch (Throwable ignored) {
+            return null;
+        }
+        if (!bounds.contains(x, y)) {
+            return null;
+        }
+        boolean pwd = false;
+        try {
+            pwd = node.isPassword();
+        } catch (Throwable ignored) {
+        }
+        String label = pwd ? "[PASSWORD]" : TreeWalker.trim(safeNodeText(node), 120);
+        if (!pwd && label.isEmpty()) {
+            label = TreeWalker.trim(safeNodeDesc(node), 120);
+        }
+        TargetInfo best = null;
+        long bestArea = currentBestArea;
+        if (!label.isEmpty() || pwd) {
+            long area = (long) Math.max(1, bounds.width()) * Math.max(1, bounds.height());
+            if (area <= bestArea) {
+                bestArea = area;
+                best = new TargetInfo(label, bounds, pwd);
+            }
+        }
+        if (!pwd) {
+            int children;
+            try {
+                children = node.getChildCount();
+            } catch (Throwable ignored) {
+                children = 0;
+            }
+            for (int i = 0; i < children; i++) {
+                guard.throwIfCancelled();
+                AccessibilityNodeInfo child = null;
+                try {
+                    child = node.getChild(i);
+                    if (child != null) {
+                        TargetInfo childInfo = findDeepestTargetAt(
+                                child, x, y, guard, depth + 1, bestArea);
+                        if (childInfo != null && childInfo.bounds != null) {
+                            long childArea = (long) Math.max(1, childInfo.bounds.width())
+                                    * Math.max(1, childInfo.bounds.height());
+                            if (childArea <= bestArea) {
+                                bestArea = childArea;
+                                best = childInfo;
+                            }
+                        }
+                    }
+                } catch (TraversalGuard.TraversalAbortedException abort) {
+                    throw abort;
+                } catch (Throwable ignored) {
+                } finally {
+                    WindowCollector.safeRecycle(child);
                 }
             }
         }
+        return best;
     }
 
-    private static String preferredPackage(List<WindowEntry> included) {
-        for (WindowEntry entry : included) {
-            if (entry.focused && !entry.packageName.isEmpty()) {
-                return entry.packageName;
-            }
+    private static CharSequence safeNodeText(AccessibilityNodeInfo node) {
+        try {
+            return node.getText();
+        } catch (Throwable ignored) {
+            return null;
         }
-        for (WindowEntry entry : included) {
-            if (entry.active && !entry.packageName.isEmpty()) {
-                return entry.packageName;
-            }
-        }
-        for (WindowEntry entry : included) {
-            if (!entry.packageName.isEmpty()) {
-                return entry.packageName;
-            }
-        }
-        return "";
     }
 
-    private static JSONArray packagesJson(List<WindowEntry> included) {
-        Set<String> packages = new LinkedHashSet<>();
-        for (WindowEntry entry : included) {
-            if (!entry.packageName.isEmpty()) {
-                packages.add(entry.packageName);
-            }
+    private static CharSequence safeNodeDesc(AccessibilityNodeInfo node) {
+        try {
+            return node.getContentDescription();
+        } catch (Throwable ignored) {
+            return null;
         }
-        JSONArray result = new JSONArray();
-        for (String pkg : packages) {
-            result.put(pkg);
-        }
-        return result;
     }
 
-    private static JSONArray windowsJson(List<WindowEntry> entries) throws JSONException {
-        JSONArray result = new JSONArray();
-        for (WindowEntry entry : entries) {
-            JSONObject item = new JSONObject();
-            item.put("id", entry.id);
-            item.put("package", entry.packageName);
-            item.put("display", entry.displayId);
-            item.put("type", windowTypeName(entry.type));
-            item.put("layer", entry.layer);
-            item.put("active", entry.active);
-            item.put("focused", entry.focused);
-            item.put("bounds", new JSONArray().put(entry.bounds.left).put(entry.bounds.top)
-                    .put(entry.bounds.right).put(entry.bounds.bottom));
-            item.put("included", entry.included());
-            if (entry.exclusion != null) {
-                item.put("reason", entry.exclusion);
-            }
-            result.put(item);
-        }
-        return result;
+    public CompactSnapshotOutcome collectCompactSnapshot(int display, String packageFilter,
+                                                         boolean raw, boolean important) {
+        return collectCompactSnapshot(display, packageFilter, raw, important, 400,
+                TraversalGuard.DEFAULT_MAX_DEPTH);
     }
 
-    private static String windowTypeName(int type) {
-        switch (type) {
-            case AccessibilityWindowInfo.TYPE_APPLICATION:
-                return "application";
-            case AccessibilityWindowInfo.TYPE_INPUT_METHOD:
-                return "input_method";
-            case AccessibilityWindowInfo.TYPE_SYSTEM:
-                return "system";
-            case AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY:
-                return "accessibility_overlay";
-            default:
-                return "type_" + type;
+    public CompactSnapshotOutcome collectCompactSnapshot(int display, String packageFilter,
+                                                         boolean raw, boolean important,
+                                                         int limit, int depth) {
+        final int targetDisplay = Math.max(0, display);
+        final String filter = packageFilter == null ? "" : packageFilter.trim();
+        final int effLimit = limit <= 0 ? (raw ? 800 : 400)
+                : Math.min(limit, raw ? 2000 : 1000);
+        final int effDepth = depth <= 0 ? TraversalGuard.DEFAULT_MAX_DEPTH
+                : Math.min(depth, TraversalGuard.DEFAULT_MAX_DEPTH);
+        final TraversalGuard guard = TraversalGuard.withTimeout(
+                effDepth,
+                raw ? TraversalGuard.DEFAULT_RAW_MAX_VISITED
+                        : TraversalGuard.DEFAULT_MAX_VISITED,
+                9500L);
+        if (important) {
+            pushImportantViews();
+        }
+        try {
+            return runA11y(g -> {
+                WindowCollector.Snapshot snapshot =
+                        WindowCollector.collect(this, targetDisplay, raw, filter);
+                try {
+                    if (snapshot.hasProtectedPackage()) {
+                        SnapshotCache.clear(targetDisplay);
+                        return new CompactSnapshotOutcome(null,
+                                WindowCollector.protectedBlockedError(snapshot.protectedPackage));
+                    }
+                    if (snapshot.hostActiveOrFocused) {
+                        SnapshotCache.clear(targetDisplay);
+                        return new CompactSnapshotOutcome(null,
+                                WindowCollector.hostBlockedError());
+                    }
+                    List<WindowCollector.WindowEntry> included = snapshot.includedEntries();
+                    if (included.isEmpty()) {
+                        JSONObject err = Json.error(filter.isEmpty()
+                                ? "no_active_window" : "package_window_not_found");
+                        return new CompactSnapshotOutcome(null, err);
+                    }
+                    String topPackage = WindowCollector.preferredPackage(included);
+                    String activity = lastEventPackage.equals(topPackage) ? lastEventClass : "";
+                    List<TreeWalker.CompactNode> rawNodes = new ArrayList<>();
+                    Set<String> seen = new HashSet<>();
+                    for (WindowCollector.WindowEntry entry : included) {
+                        int remaining = Math.max(0, effLimit - rawNodes.size());
+                        if (remaining <= 0) {
+                            break;
+                        }
+                        TreeWalker.walkCompact(entry.root, entry.id, entry.packageName,
+                                entry.bounds, rawNodes, effLimit, effDepth, seen, raw, true, g);
+                    }
+                    SnapshotCache.SnapshotResult res = SnapshotCache.update(
+                            targetDisplay, topPackage, activity,
+                            snapshot.screenWidth, snapshot.screenHeight, rawNodes);
+                    return new CompactSnapshotOutcome(res, null);
+                } finally {
+                    snapshot.recycle();
+                }
+            }, guard, 10000L);
+        } catch (Throwable t) {
+            return new CompactSnapshotOutcome(null, safetyFailure(t));
+        } finally {
+            if (important) {
+                popImportantViews();
+            }
+        }
+    }
+
+    public JSONObject buildObservePayload(int display, String observeMode, boolean norm,
+                                          boolean actionOk, String actionError)
+            throws JSONException {
+        return buildObservePayload(display, observeMode, norm, actionOk, actionError,
+                false, 0L, "");
+    }
+
+    public JSONObject buildObservePayload(int display, String observeMode, boolean norm,
+                                          boolean actionOk, String actionError,
+                                          boolean isTapOrSwipe, long preActionRev,
+                                          String preActionPkg) throws JSONException {
+        return buildObservePayload(display, observeMode, norm, actionOk, actionError,
+                isTapOrSwipe, preActionRev, preActionPkg, false);
+    }
+
+    public JSONObject buildObservePayload(int display, String observeMode, boolean norm,
+                                          boolean actionOk, String actionError,
+                                          boolean isTapOrSwipe, long preActionRev,
+                                          String preActionPkg, boolean alreadySettled)
+            throws JSONException {
+        return buildObservePayload(display, observeMode, norm, actionOk, actionError,
+                isTapOrSwipe, preActionRev, preActionPkg, alreadySettled, 0L);
+    }
+
+    public JSONObject buildObservePayload(int display, String observeMode, boolean norm,
+                                          boolean actionOk, String actionError,
+                                          boolean isTapOrSwipe, long preActionRev,
+                                          String preActionPkg, boolean alreadySettled,
+                                          long preFrameSeq)
+            throws JSONException {
+        String mode = observeMode == null ? "none" : observeMode.trim().toLowerCase(Locale.ROOT);
+        if (mode.isEmpty() || "none".equals(mode)) {
+            return null;
+        }
+        int targetDisplay = Math.max(0, display);
+        if ("protected_package_blocked".equals(actionError)) {
+            SnapshotCache.clear(targetDisplay);
+            JSONObject blocked = Json.error("protected_package_blocked");
+            blocked.put("mode", "blocked");
+            return blocked;
+        }
+
+        boolean preWebLike = isWebViewLikePackage(preActionPkg);
+        if (actionOk && !alreadySettled) {
+            long quietMs = preWebLike ? 240L : 180L;
+            long budgetMs = preWebLike ? 1100L : 800L;
+            waitForSettle(targetDisplay, quietMs, budgetMs, preFrameSeq > 0L ? preFrameSeq : 0L);
+        }
+        WindowCollector.invalidateRequestScope();
+
+        CompactSnapshotOutcome outcome = collectCompactSnapshot(targetDisplay, "", false, false);
+        if (actionOk && !outcome.ok()) {
+            String transientErr = outcome.error != null ? outcome.error.optString("error", "") : "";
+            for (int retry = 0; retry < 2 && "no_active_window".equals(transientErr); retry++) {
+                try {
+                    Thread.sleep(150L);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+                WindowCollector.invalidateRequestScope();
+                outcome = collectCompactSnapshot(targetDisplay, "", false, false);
+                if (outcome.ok()) {
+                    break;
+                }
+                transientErr = outcome.error != null ? outcome.error.optString("error", "") : "";
+            }
+        }
+        // Chrome / WebView 的无障碍树同步常略晚于首帧绘制；若点击/滑动后树仍无变化，宽容补等 140ms 重采一次。
+        if (actionOk && !alreadySettled && isTapOrSwipe && outcome.ok() && outcome.snapshot != null
+                && outcome.snapshot.diff.isEmpty()
+                && (preWebLike || isWebViewLikePackage(outcome.snapshot.packageName))) {
+            try {
+                Thread.sleep(140L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            WindowCollector.invalidateRequestScope();
+            outcome = collectCompactSnapshot(targetDisplay, "", false, false);
+        }
+        if (!outcome.ok()) {
+            String errCode = outcome.error != null ? outcome.error.optString("error", "") : "";
+            if ("protected_package_blocked".equals(errCode)) {
+                SnapshotCache.clear(targetDisplay);
+                JSONObject blocked = Json.error("protected_package_blocked");
+                blocked.put("mode", "blocked");
+                return blocked;
+            }
+            // 无障碍窗口为空且非受保护应用时，在 visual / auto 模式下尝试视觉兜底。
+            if (!"visual".equals(mode) && !"auto".equals(mode)) {
+                return outcome.error != null ? outcome.error : Json.error("no_active_window");
+            }
+        }
+
+        SnapshotCache.SnapshotResult snap = outcome.snapshot;
+        boolean sparseOrUnlabelled = snap == null
+                || snap.actionableCount < 3
+                || (snap.actionableCount > 0
+                        && snap.unlabelledActionableCount * 2 > snap.actionableCount);
+        boolean suspectedNoOp = snap != null
+                && isTapOrSwipe
+                && actionOk
+                && snap.diff.isEmpty()
+                && preActionPkg != null
+                && !preActionPkg.isEmpty()
+                && preActionPkg.equals(snap.packageName);
+        boolean failureRecovery = !actionOk && !"kill_switch_active".equals(actionError);
+
+        boolean escalateVisual = "visual".equals(mode)
+                || ("auto".equals(mode)
+                        && (sparseOrUnlabelled || failureRecovery || suspectedNoOp));
+
+        JSONObject obs = new JSONObject();
+        if (snap != null) {
+            obs.put("rev", snap.rev);
+            obs.put("package", snap.packageName);
+            obs.put("activity", snap.activity);
+            obs.put("screen", new JSONArray().put(snap.screenWidth).put(snap.screenHeight));
+            obs.put("actionable_count", snap.actionableCount);
+        } else {
+            obs.put("rev", SnapshotCache.currentRev(targetDisplay));
+            obs.put("package", "");
+            obs.put("activity", "");
+            obs.put("screen", WindowCollector.screenSizeJson(this, targetDisplay));
+            obs.put("actionable_count", 0);
+        }
+
+        if (escalateVisual) {
+            obs.put("mode", "visual");
+            obs.put("tier", 1);
+            obs.put("visual_recommended", true);
+            if (snap != null) {
+                obs.put("compact_text", snap.formatCompactText(norm));
+                if (!snap.packageChanged && preActionRev > 0L && !snap.diff.isEmpty()) {
+                    obs.put("diff", snap.diffJson(norm));
+                }
+            } else {
+                obs.put("compact_text", "");
+            }
+            JSONObject imageObj = captureSomImageForObserve(targetDisplay, snap);
+            if (imageObj != null && "protected_package_blocked".equals(imageObj.optString("error"))) {
+                SnapshotCache.clear(targetDisplay);
+                JSONObject blocked = Json.error("protected_package_blocked");
+                blocked.put("mode", "blocked");
+                return blocked;
+            }
+            if (imageObj != null && !imageObj.has("error")) {
+                obs.put("image", imageObj);
+            }
+            return obs;
+        }
+
+        obs.put("tier", 0);
+        obs.put("visual_recommended", false);
+        boolean canDiff = ("diff".equals(mode) || "auto".equals(mode))
+                && snap != null
+                && !snap.packageChanged
+                && (preActionRev > 0L || snap.prevRev > 0L);
+        if (canDiff) {
+            obs.put("mode", "diff");
+            obs.put("diff", snap.diffJson(norm));
+            obs.put("compact_text", snap.formatDiffText(norm));
+        } else {
+            obs.put("mode", "full");
+            obs.put("compact_text", snap != null ? snap.formatCompactText(norm) : "");
+        }
+        return obs;
+    }
+
+    private JSONObject captureSomImageForObserve(int display, SnapshotCache.SnapshotResult snap)
+            throws JSONException {
+        JSONObject safety = checkScreenshotSafety(display);
+        if (safety != null) {
+            return safety;
+        }
+        Bitmap raw = null;
+        Bitmap scaled = null;
+        Bitmap annotated = null;
+        try {
+            if (display == 0) {
+                raw = takeScreenshotBitmap();
+            } else {
+                VscreenManager.CoreResponse resp = VscreenManager.request(
+                        this, display, "GET", "/snapshot?format=png", null, 8000);
+                if (resp != null && resp.code == 200 && resp.body.length > 0) {
+                    raw = BitmapFactory.decodeByteArray(resp.body, 0, resp.body.length);
+                }
+            }
+            if (raw == null) {
+                return null;
+            }
+            int srcW = raw.getWidth();
+            int srcH = raw.getHeight();
+            int maxDim = 768;
+            int outW = srcW;
+            int outH = srcH;
+            if (Math.max(srcW, srcH) > maxDim) {
+                float ratio = maxDim / (float) Math.max(srcW, srcH);
+                outW = Math.max(1, Math.round(srcW * ratio));
+                outH = Math.max(1, Math.round(srcH * ratio));
+                scaled = Bitmap.createScaledBitmap(raw, outW, outH, true);
+            } else {
+                scaled = raw;
+            }
+
+            List<ScreenAnnotator.SomBox> boxes = new ArrayList<>();
+            if (snap != null && snap.screenWidth > 0 && snap.screenHeight > 0) {
+                float sx = outW / (float) snap.screenWidth;
+                float sy = outH / (float) snap.screenHeight;
+                for (SnapshotCache.SnapshotEntry entry : snap.nodes) {
+                    if (entry != null && entry.actionable && entry.bounds.width() > 0
+                            && entry.bounds.height() > 0) {
+                        Rect scaledRect = new Rect(
+                                Math.round(entry.bounds.left * sx),
+                                Math.round(entry.bounds.top * sy),
+                                Math.round(entry.bounds.right * sx),
+                                Math.round(entry.bounds.bottom * sy));
+                        boxes.add(new ScreenAnnotator.SomBox(
+                                entry.numId, scaledRect, entry.label, entry.role));
+                    }
+                }
+            }
+            annotated = ScreenAnnotator.drawSom(scaled, boxes);
+            if (annotated == null) {
+                annotated = scaled;
+            }
+            String dhash = ScreenAnnotator.computeDHash(annotated);
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            if (!annotated.compress(Bitmap.CompressFormat.JPEG, 65, baos)) {
+                return null;
+            }
+            byte[] bytes = baos.toByteArray();
+            JSONObject img = new JSONObject();
+            img.put("mime", "image/jpeg");
+            img.put("width", annotated.getWidth());
+            img.put("height", annotated.getHeight());
+            img.put("som", true);
+            if (!dhash.isEmpty()) {
+                img.put("dhash", dhash);
+            }
+            img.put("base64", Base64.encodeToString(bytes, Base64.NO_WRAP));
+            return img;
+        } catch (Throwable t) {
+            if ("protected_package_blocked".equals(t.getMessage())) {
+                return Json.error("protected_package_blocked");
+            }
+            return null;
+        } finally {
+            if (annotated != null && annotated != scaled && annotated != raw
+                    && !annotated.isRecycled()) {
+                annotated.recycle();
+            }
+            if (scaled != null && scaled != raw && !scaled.isRecycled()) {
+                scaled.recycle();
+            }
+            if (raw != null && !raw.isRecycled()) {
+                raw.recycle();
+            }
         }
     }
 
@@ -558,7 +1691,6 @@ public class DroidAccessibilityService extends AccessibilityService {
     // 读屏
     // ------------------------------------------------------------------
 
-    /** 兼容旧调用：默认窗口过滤、非 raw。 */
     public JSONObject dumpTree(int requestedLimit, int requestedDepth) throws Exception {
         return dumpTree(requestedLimit, requestedDepth, "", false);
     }
@@ -575,26 +1707,66 @@ public class DroidAccessibilityService extends AccessibilityService {
 
     public JSONObject dumpTree(int requestedLimit, int requestedDepth, String packageFilter,
                                boolean raw, int display, boolean textOnly) throws Exception {
+        return dumpTree(requestedLimit, requestedDepth, packageFilter, raw, display,
+                textOnly, false, false, false, false, false, 0L);
+    }
+
+    public JSONObject dumpTree(int requestedLimit, int requestedDepth, String packageFilter,
+                               boolean raw, int display, boolean textOnly, boolean norm,
+                               boolean actionableOnly, boolean brief, boolean compact,
+                               boolean important, long diffFromRev) throws Exception {
         final int limit = requestedLimit <= 0 ? (raw ? 800 : 400)
                 : Math.min(requestedLimit, raw ? 2000 : 1000);
-        final int depth = requestedDepth <= 0 ? (raw ? 80 : 60)
-                : Math.min(requestedDepth, 120);
+        final int depth = requestedDepth <= 0 ? TraversalGuard.DEFAULT_MAX_DEPTH
+                : Math.min(requestedDepth, TraversalGuard.DEFAULT_MAX_DEPTH);
         final String filter = packageFilter == null ? "" : packageFilter.trim();
         final boolean rawMode = raw;
         final int targetDisplay = Math.max(0, display);
         final boolean textOnlyMode = textOnly;
-        return runOnMain(
-                () -> dumpTreeOnMain(limit, depth, filter, rawMode, targetDisplay,
-                        textOnlyMode), 10000);
+        final TraversalGuard guard = TraversalGuard.withTimeout(
+                depth,
+                rawMode ? TraversalGuard.DEFAULT_RAW_MAX_VISITED
+                        : TraversalGuard.DEFAULT_MAX_VISITED,
+                9500L);
+        if (important) {
+            pushImportantViews();
+        }
+        try {
+            return runA11y(
+                    g -> dumpTreeInWorker(limit, depth, filter, rawMode, targetDisplay,
+                            textOnlyMode, norm, actionableOnly, brief, compact, diffFromRev, g),
+                    guard, 10000L);
+        } catch (Throwable t) {
+            JSONObject mapped = mapA11yException(t);
+            if (mapped != null) {
+                return mapped;
+            }
+            throw t;
+        } finally {
+            if (important) {
+                popImportantViews();
+            }
+        }
     }
 
-    private JSONObject dumpTreeOnMain(int limit, int depth, String packageFilter, boolean raw,
-                                      int display, boolean textOnly)
+    private JSONObject dumpTreeInWorker(int limit, int depth, String packageFilter, boolean raw,
+                                        int display, boolean textOnly, boolean norm,
+                                        boolean actionableOnly, boolean brief, boolean compact,
+                                        long diffFromRev, TraversalGuard guard)
             throws JSONException {
-        List<WindowEntry> entries = collectWindowEntries(display, raw, packageFilter);
+        WindowCollector.Snapshot snapshot =
+                WindowCollector.collect(this, display, raw, packageFilter);
         try {
-            List<WindowEntry> included = includedEntries(entries);
-            JSONArray windows = windowsJson(entries);
+            if (snapshot.hasProtectedPackage()) {
+                SnapshotCache.clear(display);
+                return WindowCollector.protectedBlockedError(snapshot.protectedPackage);
+            }
+            if (snapshot.hostActiveOrFocused) {
+                SnapshotCache.clear(display);
+                return WindowCollector.hostBlockedError();
+            }
+            List<WindowCollector.WindowEntry> included = snapshot.includedEntries();
+            JSONArray windows = WindowCollector.windowsJson(snapshot.entries);
             if (included.isEmpty()) {
                 JSONObject error = Json.error(packageFilter.isEmpty()
                         ? "no_active_window" : "package_window_not_found");
@@ -607,345 +1779,114 @@ public class DroidAccessibilityService extends AccessibilityService {
                 return error;
             }
 
-            String topPackage = preferredPackage(included);
+            String topPackage = WindowCollector.preferredPackage(included);
+            String activity = lastEventPackage.equals(topPackage) ? lastEventClass : "";
             boolean multi = included.size() > 1;
-            JSONArray nodes = textOnly ? null : new JSONArray();
-            int[] produced = new int[]{0};
-            StringBuilder text = new StringBuilder();
+            List<TreeWalker.CompactNode> rawNodes = new ArrayList<>();
             Set<String> seen = new HashSet<>();
-            for (WindowEntry entry : included) {
-                walkTree(entry.root, entry.id, entry.packageName, entry.bounds, nodes, produced,
-                        text, 0, limit, depth, seen, raw, multi, textOnly);
-                if (produced[0] >= limit) {
+            for (WindowCollector.WindowEntry entry : included) {
+                TreeWalker.walkCompact(entry.root, entry.id, entry.packageName, entry.bounds,
+                        rawNodes, limit, depth, seen, raw, !textOnly, guard);
+                if (rawNodes.size() >= limit) {
                     break;
+                }
+            }
+
+            SnapshotCache.SnapshotResult snapResult = SnapshotCache.update(
+                    display, topPackage, activity,
+                    snapshot.screenWidth, snapshot.screenHeight, rawNodes);
+
+            boolean diffHit = diffFromRev > 0L
+                    && SnapshotCache.hasSnapshotRev(display, diffFromRev, topPackage);
+            JSONArray diffArr = diffHit
+                    ? SnapshotCache.computeDiffJson(display, diffFromRev, topPackage, norm)
+                    : null;
+            String diffTxt = diffHit
+                    ? SnapshotCache.computeDiffText(display, diffFromRev, topPackage, norm)
+                    : null;
+            diffHit = diffHit && diffArr != null && diffTxt != null;
+
+            JSONArray nodes = textOnly ? null : new JSONArray();
+            StringBuilder text = new StringBuilder();
+            StringBuilder compactTextBuf = new StringBuilder();
+            int producedCount = 0;
+
+            if (compact) {
+                for (SnapshotCache.SnapshotEntry entry : snapResult.nodes) {
+                    if (actionableOnly && !entry.actionable) {
+                        continue;
+                    }
+                    producedCount++;
+                    compactTextBuf.append(entry.toCompactLine(
+                            norm, snapshot.screenWidth, snapshot.screenHeight)).append('\n');
+                    if (!textOnly && nodes != null) {
+                        nodes.put(entry.toJson(norm, snapshot.screenWidth, snapshot.screenHeight));
+                    }
+                }
+            } else {
+                for (TreeWalker.CompactNode cn : rawNodes) {
+                    if (actionableOnly && !cn.actionable) {
+                        continue;
+                    }
+                    producedCount++;
+                    SnapshotCache.SnapshotEntry mapped = snapResult.findBySourceId(cn.id);
+                    String ref = mapped != null ? mapped.ref : null;
+                    String sig = mapped != null ? mapped.sig : null;
+                    if (!textOnly && nodes != null) {
+                        nodes.put(TreeWalker.compactNodeToJson(
+                                cn, cn.id, raw, multi, norm,
+                                snapshot.screenWidth, snapshot.screenHeight, ref, sig));
+                    }
+                    if (!cn.text.isEmpty() || !cn.agg.isEmpty() || cn.actionable) {
+                        TreeWalker.appendFormattedLine(text, cn, cn.id, multi, norm, brief,
+                                snapshot.screenWidth, snapshot.screenHeight);
+                    }
+                }
+                for (SnapshotCache.SnapshotEntry entry : snapResult.nodes) {
+                    if (actionableOnly && !entry.actionable) {
+                        continue;
+                    }
+                    compactTextBuf.append(entry.toCompactLine(
+                            norm, snapshot.screenWidth, snapshot.screenHeight)).append('\n');
                 }
             }
 
             JSONObject result = Json.ok();
             result.put("package", topPackage);
-            result.put("packages", packagesJson(included));
-            result.put("activity", lastEventPackage.equals(topPackage) ? lastEventClass : "");
+            result.put("packages", WindowCollector.packagesJson(included));
+            result.put("activity", activity);
             result.put("display", display);
-            result.put("screen", screenSizeJson(display));
+            result.put("screen", WindowCollector.screenSizeJson(this, display));
             result.put("windowCount", included.size());
             result.put("multiWindow", multi);
             result.put("windows", windows);
             result.put("raw", raw);
-            result.put("count", produced[0]);
-            result.put("truncated", produced[0] >= limit);
+            result.put("rev", snapResult.rev);
+            result.put("prev_rev", snapResult.prevRev);
+            result.put("norm", norm);
+            result.put("actionable_only", actionableOnly);
+            result.put("brief", brief);
+            result.put("compact", compact);
+            result.put("actionable_count", snapResult.actionableCount);
+            result.put("count", producedCount);
+            result.put("truncated", rawNodes.size() >= limit || guard.isTruncated());
             result.put("text_only", textOnly);
+            if (diffHit) {
+                result.put("mode", "diff");
+                result.put("diff", diffArr);
+                result.put("compact_text", diffTxt);
+            } else {
+                result.put("mode", "full");
+                result.put("compact_text", compactTextBuf.toString());
+            }
             if (!textOnly) {
                 result.put("nodes", nodes);
             }
-            result.put("text", text.toString());
+            result.put("text", compact ? compactTextBuf.toString() : text.toString());
             return result;
         } finally {
-            recycleEntries(entries);
+            snapshot.recycle();
         }
-    }
-
-    private void walkTree(AccessibilityNodeInfo node, int windowId, String pkg, Rect windowBounds,
-                          JSONArray nodes, int[] produced, StringBuilder text, int level, int limit,
-                          int maxDepth, Set<String> seen, boolean raw, boolean multi,
-                          boolean textOnly) throws JSONException {
-        if (node == null || produced[0] >= limit || level > maxDepth) {
-            return;
-        }
-        boolean password = node.isPassword();
-        boolean clickable = node.isClickable();
-        boolean editable = node.isEditable();
-        boolean scrollable = node.isScrollable();
-        boolean checkable = node.isCheckable();
-        boolean checked = node.isChecked();
-        boolean enabled = node.isEnabled();
-        boolean visible = node.isVisibleToUser();
-
-        String rawText = password ? "" : trim(node.getText(), 300);
-        String desc = password ? "" : trim(node.getContentDescription(), 200);
-        String label = password ? "[PASSWORD]" : (rawText.isEmpty() ? desc : rawText);
-
-        Rect bounds = new Rect();
-        node.getBoundsInScreen(bounds);
-        boolean ordered = bounds.right >= bounds.left && bounds.bottom >= bounds.top;
-        boolean hasArea = bounds.width() > 0 && bounds.height() > 0;
-        boolean hasText = label.length() > 0;
-        boolean actionable = clickable || editable || scrollable || checkable;
-
-        // 不再用 isVisibleToUser 丢节点（微信里常有可见文字被标成 false），
-        // 但也不把滚出窗口的离屏节点混进来：正常模式要求与窗口区域有交集。
-        boolean onScreen;
-        if (hasArea) {
-            onScreen = Rect.intersects(bounds, windowBounds);
-        } else {
-            onScreen = windowBounds.contains(bounds.left, bounds.top);
-        }
-
-        // 微信常见的“外层可点、内层文字”：外层无文字时聚合子节点文字，避免信息丢失。
-        String agg = "";
-        if (!password && !hasText && actionable) {
-            agg = aggregateChildText(node, 1, 100);
-        }
-
-        // 零面积但带文字的子节点是微信/自绘界面的关键信息，保留；
-        // 零面积且无文字的纯容器（没有可点面积）在正常模式下略过。
-        boolean report = raw || (ordered && onScreen && (hasText || (actionable && hasArea)));
-        if (report) {
-            int index = produced[0] + 1;
-            String cls = simpleClass(node);
-            String dedupe = windowId + "|" + label + "|" + agg + "|" + bounds.left + ","
-                    + bounds.top + "," + bounds.right + "," + bounds.bottom + "|"
-                    + clickable + "|" + editable + "|" + cls;
-            if (raw || seen.add(dedupe)) {
-                produced[0]++;
-                if (!textOnly) {
-                    JSONObject item = new JSONObject();
-                    item.put("id", index);
-                    if (raw || multi) {
-                        item.put("window", windowId);
-                    }
-                    if (raw || multi) {
-                        item.put("pkg", pkg);
-                    }
-                    if (!label.isEmpty()) {
-                        item.put("text", label);
-                    }
-                    if (!desc.isEmpty()) {
-                        item.put("desc", desc);
-                    }
-                    if (!agg.isEmpty()) {
-                        item.put("agg", agg);
-                    }
-                    if (!cls.isEmpty()) {
-                        item.put("class", cls);
-                    }
-                    String view = viewId(node);
-                    if (!view.isEmpty()) {
-                        item.put("view", view);
-                    }
-                    item.put("bounds", new JSONArray().put(bounds.left).put(bounds.top)
-                            .put(bounds.right).put(bounds.bottom));
-                    item.put("center", new JSONArray().put(bounds.centerX())
-                            .put(bounds.centerY()));
-                    if (raw) {
-                        item.put("area", hasArea);
-                        item.put("visible", visible);
-                    } else if (!visible) {
-                        item.put("visible", false);
-                    }
-                    if (clickable) {
-                        item.put("clickable", true);
-                    }
-                    if (editable) {
-                        item.put("editable", true);
-                    }
-                    if (scrollable) {
-                        item.put("scrollable", true);
-                    }
-                    if (checkable) {
-                        item.put("checkable", true);
-                        item.put("checked", checked);
-                    }
-                    if (!enabled) {
-                        item.put("enabled", false);
-                    }
-                    if (password) {
-                        item.put("password", true);
-                    }
-                    JSONArray actions = actionNames(node);
-                    if (actions.length() > 0) {
-                        item.put("actions", actions);
-                    }
-                    nodes.put(item);
-                }
-
-                if (hasText || !agg.isEmpty() || actionable) {
-                    appendTextLine(text, index, windowId, multi, label, agg, clickable, editable,
-                            scrollable, enabled, bounds, hasArea, visible);
-                }
-            }
-        }
-
-        if (password) {
-            return;
-        }
-        int children = node.getChildCount();
-        for (int i = 0; i < children && produced[0] < limit; i++) {
-            AccessibilityNodeInfo child = null;
-            try {
-                child = node.getChild(i);
-                if (child != null) {
-                    walkTree(child, windowId, pkg, windowBounds, nodes, produced, text, level + 1,
-                            limit, maxDepth, seen, raw, multi, textOnly);
-                }
-            } finally {
-                if (child != null) {
-                    child.recycle();
-                }
-            }
-        }
-    }
-
-    private static void appendTextLine(StringBuilder text, int index, int windowId, boolean multi,
-                                       String label, String agg, boolean clickable, boolean editable,
-                                       boolean scrollable, boolean enabled, Rect bounds,
-                                       boolean hasArea, boolean visible) {
-        text.append('[').append(index).append(']');
-        if (multi) {
-            text.append("[w").append(windowId).append(']');
-        }
-        if (!label.isEmpty()) {
-            text.append(" \"").append(label.replace('\n', ' ').replace('"', '\'')).append('"');
-        }
-        if (!agg.isEmpty()) {
-            text.append(" 子文本=\"").append(agg.replace('\n', ' ').replace('"', '\'')).append('"');
-        }
-        if (clickable) {
-            text.append(" 可点击");
-        }
-        if (editable) {
-            text.append(" 可输入");
-        }
-        if (scrollable) {
-            text.append(" 可滚动");
-        }
-        if (!enabled) {
-            text.append(" 已禁用");
-        }
-        if (!visible) {
-            text.append(" 不可见");
-        }
-        if (!hasArea) {
-            text.append(" 无面积");
-        }
-        text.append(" 中心=(").append(bounds.centerX()).append(',')
-                .append(bounds.centerY()).append(')');
-        text.append(" 区域=(").append(bounds.left).append(',').append(bounds.top)
-                .append(',').append(bounds.right).append(',').append(bounds.bottom)
-                .append(")\n");
-    }
-
-    private static String aggregateChildText(AccessibilityNodeInfo node, int maxDepth, int maxLen) {
-        StringBuilder out = new StringBuilder();
-        collectChildText(node, 0, maxDepth, maxLen, out);
-        return out.toString().trim();
-    }
-
-    private static void collectChildText(AccessibilityNodeInfo node, int level, int maxDepth,
-                                         int maxLen, StringBuilder out) {
-        if (node == null || level > maxDepth || out.length() >= maxLen) {
-            return;
-        }
-        int children = node.getChildCount();
-        for (int i = 0; i < children && out.length() < maxLen; i++) {
-            AccessibilityNodeInfo child = null;
-            try {
-                child = node.getChild(i);
-                if (child == null || child.isPassword()) {
-                    continue;
-                }
-                String value = trim(child.getText(), 80);
-                if (value.isEmpty()) {
-                    value = trim(child.getContentDescription(), 80);
-                }
-                if (!value.isEmpty()) {
-                    if (out.length() > 0) {
-                        out.append(' ');
-                    }
-                    out.append(value);
-                }
-                collectChildText(child, level + 1, maxDepth, maxLen, out);
-            } catch (Throwable ignored) {
-            } finally {
-                if (child != null) {
-                    try {
-                        child.recycle();
-                    } catch (Throwable ignored) {
-                    }
-                }
-            }
-        }
-    }
-
-    private static String trim(CharSequence value, int max) {
-        if (value == null) {
-            return "";
-        }
-        String text = value.toString().trim();
-        if (text.length() > max) {
-            text = text.substring(0, max);
-        }
-        return text;
-    }
-
-    private static String str(CharSequence value) {
-        return value == null ? "" : value.toString();
-    }
-
-    private static String simpleClass(AccessibilityNodeInfo node) {
-        try {
-            CharSequence value = node.getClassName();
-            if (value == null) {
-                return "";
-            }
-            String cls = value.toString();
-            int dot = cls.lastIndexOf('.');
-            return dot >= 0 ? cls.substring(dot + 1) : cls;
-        } catch (Throwable ignored) {
-            return "";
-        }
-    }
-
-    private static String viewId(AccessibilityNodeInfo node) {
-        try {
-            String id = node.getViewIdResourceName();
-            if (id == null) {
-                return "";
-            }
-            int slash = id.indexOf('/');
-            String value = slash >= 0 ? id.substring(slash + 1) : id;
-            return value.length() > 120 ? value.substring(0, 120) : value;
-        } catch (Throwable ignored) {
-            return "";
-        }
-    }
-
-    private static JSONArray actionNames(AccessibilityNodeInfo node) {
-        JSONArray result = new JSONArray();
-        try {
-            List<AccessibilityNodeInfo.AccessibilityAction> actions = node.getActionList();
-            if (actions == null) {
-                return result;
-            }
-            for (AccessibilityNodeInfo.AccessibilityAction action : actions) {
-                if (action == null) {
-                    continue;
-                }
-                switch (action.getId()) {
-                    case AccessibilityNodeInfo.ACTION_CLICK:
-                        result.put("click");
-                        break;
-                    case AccessibilityNodeInfo.ACTION_LONG_CLICK:
-                        result.put("long_click");
-                        break;
-                    case AccessibilityNodeInfo.ACTION_SCROLL_FORWARD:
-                        result.put("scroll_forward");
-                        break;
-                    case AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD:
-                        result.put("scroll_backward");
-                        break;
-                    case AccessibilityNodeInfo.ACTION_FOCUS:
-                        result.put("focus");
-                        break;
-                    case AccessibilityNodeInfo.ACTION_SET_TEXT:
-                        result.put("set_text");
-                        break;
-                    default:
-                        break;
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        return result;
     }
 
     // ------------------------------------------------------------------
@@ -972,26 +1913,49 @@ public class DroidAccessibilityService extends AccessibilityService {
         final String filter = packageFilter == null ? "" : packageFilter.trim();
         final boolean rawMode = raw;
         final int targetDisplay = Math.max(0, display);
-        return runOnMain(
-                () -> findOnMain(q, exactMatch, limit, filter, rawMode, targetDisplay), 10000);
+        final TraversalGuard guard = TraversalGuard.withTimeout(
+                TraversalGuard.DEFAULT_MAX_DEPTH,
+                rawMode ? TraversalGuard.DEFAULT_RAW_MAX_VISITED
+                        : TraversalGuard.DEFAULT_MAX_VISITED,
+                9500L);
+        try {
+            return runA11y(
+                    g -> findInWorker(q, exactMatch, limit, filter, rawMode, targetDisplay, g),
+                    guard, 10000L);
+        } catch (Throwable t) {
+            JSONObject mapped = mapA11yException(t);
+            if (mapped != null) {
+                return mapped;
+            }
+            throw t;
+        }
     }
 
-    private JSONObject findOnMain(String query, boolean exact, int limit, String packageFilter,
-                                  boolean raw, int display) throws JSONException {
-        List<WindowEntry> entries = collectWindowEntries(display, raw, packageFilter);
-        List<NodeMatch> matches = new ArrayList<>();
+    private JSONObject findInWorker(String query, boolean exact, int limit, String packageFilter,
+                                    boolean raw, int display, TraversalGuard guard)
+            throws JSONException {
+        WindowCollector.Snapshot snapshot =
+                WindowCollector.collect(this, display, raw, packageFilter);
+        List<TreeWalker.NodeMatch> matches = new ArrayList<>();
         try {
-            List<WindowEntry> included = includedEntries(entries);
-            JSONArray windows = windowsJson(entries);
+            if (snapshot.hasProtectedPackage()) {
+                SnapshotCache.clear(display);
+                return WindowCollector.protectedBlockedError(snapshot.protectedPackage);
+            }
+            if (snapshot.hostActiveOrFocused) {
+                SnapshotCache.clear(display);
+                return WindowCollector.hostBlockedError();
+            }
+            List<WindowCollector.WindowEntry> included = snapshot.includedEntries();
+            JSONArray windows = WindowCollector.windowsJson(snapshot.entries);
             if (included.isEmpty()) {
                 JSONObject error = Json.error(packageFilter.isEmpty()
                         ? "no_active_window" : "package_window_not_found");
                 error.put("windows", windows);
                 return error;
             }
-            for (WindowEntry entry : included) {
-                collectFromRoot(entry.root, entry.id, entry.packageName, query, exact,
-                        matches, limit);
+            for (WindowCollector.WindowEntry entry : included) {
+                TreeWalker.collectFromRoot(entry, query, exact, raw, matches, limit, guard);
                 if (matches.size() >= limit) {
                     break;
                 }
@@ -999,185 +1963,325 @@ public class DroidAccessibilityService extends AccessibilityService {
 
             JSONArray items = new JSONArray();
             for (int i = 0; i < matches.size() && items.length() < limit; i++) {
-                NodeMatch match = matches.get(i);
-                AccessibilityNodeInfo node = match.node;
-                boolean password = node.isPassword();
-                Rect bounds = new Rect();
-                node.getBoundsInScreen(bounds);
-                JSONObject item = new JSONObject();
-                item.put("id", i + 1);
-                item.put("window", match.windowId);
-                item.put("package", match.packageName);
-                String text = password ? "[PASSWORD]" : trim(node.getText(), 300);
-                String desc = password ? "" : trim(node.getContentDescription(), 200);
-                if (!text.isEmpty()) {
-                    item.put("text", text);
-                }
-                if (!desc.isEmpty()) {
-                    item.put("desc", desc);
-                }
-                String cls = simpleClass(node);
-                if (!cls.isEmpty()) {
-                    item.put("class", cls);
-                }
-                String view = viewId(node);
-                if (!view.isEmpty()) {
-                    item.put("view", view);
-                }
-                item.put("bounds", new JSONArray().put(bounds.left).put(bounds.top)
-                        .put(bounds.right).put(bounds.bottom));
-                item.put("center", new JSONArray().put(bounds.centerX()).put(bounds.centerY()));
-                if (node.isClickable()) {
-                    item.put("clickable", true);
-                }
-                if (node.isEditable()) {
-                    item.put("editable", true);
-                }
-                if (password) {
-                    item.put("password", true);
-                }
-                items.put(item);
+                items.put(TreeWalker.matchToJson(matches.get(i), i + 1));
             }
 
             JSONObject result = Json.ok();
-            result.put("package", preferredPackage(included));
+            result.put("package", WindowCollector.preferredPackage(included));
             result.put("display", display);
             result.put("windows", windows);
             result.put("count", items.length());
             result.put("matches", items);
             return result;
         } finally {
-            recycleMatches(matches);
-            recycleEntries(entries);
-        }
-    }
-
-    private void collectFromRoot(AccessibilityNodeInfo root, int windowId, String pkg,
-                                 String query, boolean exact, List<NodeMatch> out, int cap) {
-        int children = root.getChildCount();
-        for (int i = 0; i < children && out.size() < cap; i++) {
-            AccessibilityNodeInfo child = null;
-            try {
-                child = root.getChild(i);
-                if (child != null) {
-                    boolean stored = collectMatches(child, windowId, pkg, query, exact, out, cap);
-                    if (!stored) {
-                        child.recycle();
-                    }
-                }
-            } catch (Throwable t) {
-                if (child != null) {
-                    try {
-                        child.recycle();
-                    } catch (Throwable ignored) {
-                    }
-                }
-            }
-        }
-    }
-
-    private boolean collectMatches(AccessibilityNodeInfo node, int windowId, String pkg,
-                                   String query, boolean exact, List<NodeMatch> out, int cap) {
-        if (node == null || out.size() >= cap) {
-            return false;
-        }
-        if (node.isPassword()) {
-            return false;
-        }
-        String text = str(node.getText());
-        String desc = str(node.getContentDescription());
-        boolean self = matchesText(text, query, exact) || matchesText(desc, query, exact);
-        if (!self && text.isEmpty() && desc.isEmpty() && node.isClickable()) {
-            self = matchesText(aggregateChildText(node, 1, 100), query, exact);
-        }
-        if (self) {
-            out.add(new NodeMatch(node, windowId, pkg));
-        }
-        if (out.size() >= cap) {
-            return self;
-        }
-        int children = node.getChildCount();
-        for (int i = 0; i < children && out.size() < cap; i++) {
-            AccessibilityNodeInfo child = null;
-            try {
-                child = node.getChild(i);
-                if (child != null) {
-                    boolean stored = collectMatches(child, windowId, pkg, query, exact, out, cap);
-                    if (!stored) {
-                        child.recycle();
-                    }
-                }
-            } catch (Throwable t) {
-                if (child != null) {
-                    try {
-                        child.recycle();
-                    } catch (Throwable ignored) {
-                    }
-                }
-            }
-        }
-        return self;
-    }
-
-    private static boolean matchesText(CharSequence value, String query, boolean exact) {
-        if (value == null || query.isEmpty()) {
-            return false;
-        }
-        String text = value.toString();
-        if (exact) {
-            return text.equalsIgnoreCase(query);
-        }
-        return text.toLowerCase(Locale.ROOT).contains(query.toLowerCase(Locale.ROOT));
-    }
-
-    private static void recycleMatches(List<NodeMatch> matches) {
-        for (NodeMatch match : matches) {
-            try {
-                match.node.recycle();
-            } catch (Throwable ignored) {
-            }
-        }
-    }
-
-    private static void recycleAll(List<AccessibilityNodeInfo> nodes) {
-        for (AccessibilityNodeInfo node : nodes) {
-            try {
-                node.recycle();
-            } catch (Throwable ignored) {
-            }
+            TreeWalker.recycleMatches(matches);
+            snapshot.recycle();
         }
     }
 
     // ------------------------------------------------------------------
-    // 动作
+    // 服务端长轮询等待 (/screen/wait)
     // ------------------------------------------------------------------
 
-    private boolean gestureAt(int x, int y, boolean longPress) {
-        Path path = new Path();
-        path.moveTo(x, y);
-        GestureDescription.StrokeDescription stroke =
-                new GestureDescription.StrokeDescription(path, 0, longPress ? 650 : 70);
-        return dispatchGesture(new GestureDescription.Builder().addStroke(stroke).build(),
-                null, null);
+    public JSONObject waitForCondition(String text, String desc, boolean gone, String pkg,
+                                       boolean stable, long stableMs, String anyPattern,
+                                       boolean exact, int display, long timeoutMs)
+            throws JSONException {
+        String targetText = text == null ? "" : text.trim();
+        String targetDesc = desc == null ? "" : desc.trim();
+        String targetQuery = !targetText.isEmpty() ? targetText : targetDesc;
+        String targetPkg = pkg == null ? "" : pkg.trim();
+        String anyStr = anyPattern == null ? "" : anyPattern.trim();
+        if (targetQuery.isEmpty() && targetPkg.isEmpty() && anyStr.isEmpty() && !stable) {
+            return Json.error("missing_wait_condition");
+        }
+        int targetDisplay = Math.max(0, display);
+        long timeout = Math.max(100L, Math.min(timeoutMs <= 0L ? 10000L : timeoutMs, 25000L));
+        long stableWindow = Math.max(100L, Math.min(stableMs <= 0L ? 400L : stableMs, 5000L));
+
+        String[] anyTokens = anyStr.isEmpty() ? new String[0] : anyStr.split("\\|");
+        long started = SystemClock.elapsedRealtime();
+        long deadline = started + timeout;
+
+        String prevSig = "";
+        long stableSinceMs = started;
+
+        armEvents();
+        try {
+            while (true) {
+                if (SafetyPolicy.isKillSwitchActive()) {
+                    return Json.error("kill_switch_active");
+                }
+                if (!active) {
+                    return Json.error("accessibility_service_not_connected");
+                }
+                WindowCollector.invalidateRequestScope();
+
+                long pollStart = SystemClock.elapsedRealtime();
+                JSONObject eval;
+                try {
+                    TraversalGuard guard = TraversalGuard.withTimeout(
+                            TraversalGuard.DEFAULT_MAX_DEPTH,
+                            TraversalGuard.DEFAULT_MAX_VISITED, 3500L);
+                    eval = runA11y(g -> evaluateWaitOnce(
+                            targetDisplay, targetQuery, targetPkg, anyTokens,
+                            gone, exact, stable, g), guard, 4000L);
+                } catch (Throwable t) {
+                    eval = safetyFailure(t);
+                }
+
+                String err = eval.optString("error", "");
+                if ("protected_package_blocked".equals(err)) {
+                    SnapshotCache.clear(targetDisplay);
+                    return eval;
+                }
+                if ("a11y_busy".equals(err) || "a11y_timeout".equals(err)) {
+                    return eval;
+                }
+
+                boolean matched = false;
+                String matchedCond = "";
+                String matchedVal = "";
+                if (eval.optBoolean("ok", false)) {
+                    boolean pkgOk = targetPkg.isEmpty() || eval.optBoolean("pkg_matched", false);
+                    boolean queryOk = targetQuery.isEmpty()
+                            || eval.optBoolean("query_matched", false);
+                    boolean anyOk = anyTokens.length == 0
+                            || eval.optBoolean("any_matched", false);
+                    boolean stableOk = true;
+                    if (stable) {
+                        String curSig = eval.optString("tree_sig", "");
+                        if (curSig.isEmpty() || !curSig.equals(prevSig)) {
+                            prevSig = curSig;
+                            stableSinceMs = pollStart;
+                            stableOk = false;
+                        } else {
+                            long quietDelta = targetDisplay == 0
+                                    ? Math.min(pollStart - stableSinceMs,
+                                            pollStart - Math.max(started, lastAnyEventAtMs))
+                                    : (pollStart - stableSinceMs);
+                            stableOk = quietDelta >= stableWindow;
+                        }
+                    }
+
+                    if (pkgOk && queryOk && anyOk && stableOk) {
+                        matched = true;
+                        if (!targetQuery.isEmpty()) {
+                            matchedCond = gone ? "gone" : (!targetText.isEmpty() ? "text" : "desc");
+                            matchedVal = targetQuery;
+                        } else if (anyTokens.length > 0) {
+                            matchedCond = "any";
+                            matchedVal = eval.optString("any_value", "");
+                        } else if (!targetPkg.isEmpty()) {
+                            matchedCond = "package";
+                            matchedVal = targetPkg;
+                        } else {
+                            matchedCond = "stable";
+                            matchedVal = String.valueOf(stableWindow);
+                        }
+                    }
+                }
+
+                long now = SystemClock.elapsedRealtime();
+                if (matched) {
+                    JSONObject res = Json.ok();
+                    res.put("matched_condition", matchedCond);
+                    res.put("matched_value", matchedVal);
+                    res.put("waited_ms", now - started);
+                    res.put("package", eval.optString("package", ""));
+                    res.put("rev", SnapshotCache.currentRev(targetDisplay));
+                    if (eval.has("match")) {
+                        res.put("match", eval.opt("match"));
+                    }
+                    return res;
+                }
+
+                long rem = deadline - now;
+                if (rem <= 0L) {
+                    JSONObject timeoutErr = Json.error("wait_timeout");
+                    timeoutErr.put("waited_ms", now - started);
+                    timeoutErr.put("display", targetDisplay);
+                    if (!targetQuery.isEmpty()) {
+                        timeoutErr.put("query", targetQuery);
+                        timeoutErr.put("gone", gone);
+                    }
+                    if (!targetPkg.isEmpty()) {
+                        timeoutErr.put("package_expected", targetPkg);
+                    }
+                    if (!anyStr.isEmpty()) {
+                        timeoutErr.put("any", anyStr);
+                    }
+                    timeoutErr.put("package", eval.optString("package", ""));
+                    return timeoutErr;
+                }
+
+                long sleepStep = Math.min(rem, targetDisplay == 0 ? 180L : 100L);
+                synchronized (eventWaitLock) {
+                    try {
+                        eventWaitLock.wait(sleepStep);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return Json.error("wait_interrupted");
+                    }
+                }
+            }
+        } finally {
+            disarmEvents();
+        }
     }
+
+    private JSONObject evaluateWaitOnce(int display, String query, String pkgExpected,
+                                        String[] anyTokens, boolean gone, boolean exact,
+                                        boolean needSig, TraversalGuard guard)
+            throws JSONException {
+        WindowCollector.Snapshot snapshot = WindowCollector.collect(this, display, false, "");
+        List<TreeWalker.NodeMatch> matches = new ArrayList<>();
+        try {
+            if (snapshot.hasProtectedPackage()) {
+                return WindowCollector.protectedBlockedError(snapshot.protectedPackage);
+            }
+            if (snapshot.hostActiveOrFocused) {
+                return WindowCollector.hostBlockedError();
+            }
+            List<WindowCollector.WindowEntry> included = snapshot.includedEntries();
+            if (included.isEmpty()) {
+                JSONObject empty = Json.ok();
+                empty.put("package", "");
+                empty.put("pkg_matched", gone && !pkgExpected.isEmpty());
+                empty.put("query_matched", gone);
+                empty.put("any_matched", gone);
+                empty.put("tree_sig", "");
+                return empty;
+            }
+            String topPkg = WindowCollector.preferredPackage(included);
+            JSONObject out = Json.ok();
+            out.put("package", topPkg);
+
+            if (!pkgExpected.isEmpty()) {
+                boolean eq = pkgExpected.equals(topPkg);
+                out.put("pkg_matched", gone ? !eq : eq);
+            }
+
+            if (!query.isEmpty()) {
+                for (WindowCollector.WindowEntry entry : included) {
+                    TreeWalker.collectFromRoot(entry, query, exact, false, matches, 5, guard);
+                    if (!matches.isEmpty()) {
+                        break;
+                    }
+                }
+                boolean found = !matches.isEmpty();
+                out.put("query_matched", gone ? !found : found);
+                if (found) {
+                    out.put("match", TreeWalker.matchToJson(matches.get(0), 1));
+                }
+                TreeWalker.recycleMatches(matches);
+                matches.clear();
+            }
+
+            if (anyTokens.length > 0) {
+                boolean anyFound = false;
+                String anyVal = "";
+                for (String rawTok : anyTokens) {
+                    String tok = rawTok == null ? "" : rawTok.trim();
+                    if (tok.isEmpty()) {
+                        continue;
+                    }
+                    for (WindowCollector.WindowEntry entry : included) {
+                        TreeWalker.collectFromRoot(entry, tok, exact, false, matches, 3, guard);
+                        if (!matches.isEmpty()) {
+                            break;
+                        }
+                    }
+                    if (!matches.isEmpty()) {
+                        anyFound = true;
+                        anyVal = tok;
+                        if (!out.has("match")) {
+                            out.put("match", TreeWalker.matchToJson(matches.get(0), 1));
+                        }
+                        TreeWalker.recycleMatches(matches);
+                        matches.clear();
+                        break;
+                    }
+                }
+                out.put("any_matched", gone ? !anyFound : anyFound);
+                out.put("any_value", anyVal);
+            }
+
+            if (needSig) {
+                List<TreeWalker.CompactNode> compact = new ArrayList<>();
+                Set<String> seen = new HashSet<>();
+                for (WindowCollector.WindowEntry entry : included) {
+                    TreeWalker.walkCompact(entry.root, entry.id, entry.packageName, entry.bounds,
+                            compact, 200, 32, seen, false, false, guard);
+                    if (compact.size() >= 200) {
+                        break;
+                    }
+                }
+                StringBuilder sigBuf = new StringBuilder();
+                sigBuf.append(topPkg).append('|').append(compact.size());
+                for (TreeWalker.CompactNode cn : compact) {
+                    sigBuf.append('|').append(cn.text).append('@')
+                            .append(cn.bounds.left).append(',').append(cn.bounds.top);
+                }
+                out.put("tree_sig", Integer.toHexString(sigBuf.toString().hashCode()));
+            }
+            return out;
+        } finally {
+            TreeWalker.recycleMatches(matches);
+            snapshot.recycle();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 动作（点击 / 长按 / 滑动 / 曲线 / 双指缩放 / 拖拽）
+    // ------------------------------------------------------------------
 
     /** 按坐标点击或长按。 */
     public JSONObject tap(int x, int y, boolean longPress) throws Exception {
         final int tx = x;
         final int ty = y;
         final boolean isLong = longPress;
-        return runOnMain(() -> {
-            boolean accepted = gestureAt(tx, ty, isLong);
-            JSONObject result = accepted ? Json.ok() : Json.error("gesture_rejected");
-            result.put("action", isLong ? "long_press" : "tap");
-            result.put("x", tx);
-            result.put("y", ty);
-            return result;
-        }, 5000);
+        final TraversalGuard guard = TraversalGuard.withTimeout(
+                TraversalGuard.DEFAULT_MAX_DEPTH,
+                TraversalGuard.DEFAULT_MAX_VISITED, 4500L);
+        try {
+            return runA11y(g -> {
+                WindowCollector.Snapshot snapshot = WindowCollector.collect(this, 0, false, "");
+                JSONObject blocked;
+                int screenW;
+                int screenH;
+                try {
+                    blocked = snapshot.checkActionSafety(tx, ty);
+                    screenW = snapshot.screenWidth;
+                    screenH = snapshot.screenHeight;
+                } finally {
+                    snapshot.recycle();
+                }
+                if (blocked != null) {
+                    return blocked;
+                }
+                JSONObject res = inputController.tap(
+                        this, mainHandler, tx, ty, isLong, screenW, screenH);
+                WindowCollector.invalidateRequestScope();
+                return res;
+            }, guard, 5500L);
+        } catch (Throwable t) {
+            JSONObject mapped = mapA11yException(t);
+            if (mapped != null) {
+                return mapped;
+            }
+            throw t;
+        }
     }
 
     /** 滑动。 */
     public JSONObject swipe(int x1, int y1, int x2, int y2, int durationMs) throws Exception {
+        return swipe(x1, y1, x2, y2, durationMs, 0f, false, 0f, 0f);
+    }
+
+    public JSONObject swipe(int x1, int y1, int x2, int y2, int durationMs,
+                            float curve, boolean hasCtrlPt, float ctrlX, float ctrlY)
+            throws Exception {
         if (x1 == x2 && y1 == y2) {
             return Json.error("zero_length_swipe");
         }
@@ -1186,18 +2290,120 @@ public class DroidAccessibilityService extends AccessibilityService {
         final int fx2 = x2;
         final int fy2 = y2;
         final int duration = Math.max(50, Math.min(durationMs <= 0 ? 300 : durationMs, 3000));
-        return runOnMain(() -> {
-            Path path = new Path();
-            path.moveTo(fx1, fy1);
-            path.lineTo(fx2, fy2);
-            GestureDescription.StrokeDescription stroke =
-                    new GestureDescription.StrokeDescription(path, 0, duration);
-            GestureDescription gesture = new GestureDescription.Builder().addStroke(stroke).build();
-            boolean accepted = dispatchGesture(gesture, null, null);
-            JSONObject result = accepted ? Json.ok() : Json.error("gesture_rejected");
-            result.put("duration", duration);
-            return result;
-        }, 5000);
+        final TraversalGuard guard = TraversalGuard.withTimeout(
+                TraversalGuard.DEFAULT_MAX_DEPTH,
+                TraversalGuard.DEFAULT_MAX_VISITED, duration + 4000L);
+        try {
+            return runA11y(g -> {
+                WindowCollector.Snapshot snapshot = WindowCollector.collect(this, 0, false, "");
+                JSONObject blocked;
+                int screenW;
+                int screenH;
+                try {
+                    blocked = snapshot.checkActionSafety(fx1, fy1);
+                    if (blocked == null) {
+                        blocked = snapshot.checkActionSafety(fx2, fy2);
+                    }
+                    screenW = snapshot.screenWidth;
+                    screenH = snapshot.screenHeight;
+                } finally {
+                    snapshot.recycle();
+                }
+                if (blocked != null) {
+                    return blocked;
+                }
+                JSONObject res = inputController.swipe(
+                        this, mainHandler, fx1, fy1, fx2, fy2, duration,
+                        curve, hasCtrlPt, ctrlX, ctrlY, screenW, screenH);
+                WindowCollector.invalidateRequestScope();
+                return res;
+            }, guard, duration + 4500L);
+        } catch (Throwable t) {
+            JSONObject mapped = mapA11yException(t);
+            if (mapped != null) {
+                return mapped;
+            }
+            throw t;
+        }
+    }
+
+    public JSONObject pinch(int cx, int cy, int startDist, int endDist,
+                            float angleDeg, long durationMs) throws Exception {
+        final long duration = Math.max(80L, Math.min(durationMs <= 0L ? 300L : durationMs, 3000L));
+        final TraversalGuard guard = TraversalGuard.withTimeout(
+                TraversalGuard.DEFAULT_MAX_DEPTH,
+                TraversalGuard.DEFAULT_MAX_VISITED, duration + 4000L);
+        try {
+            return runA11y(g -> {
+                WindowCollector.Snapshot snapshot = WindowCollector.collect(this, 0, false, "");
+                JSONObject blocked;
+                int screenW;
+                int screenH;
+                try {
+                    blocked = snapshot.checkActionSafety(cx, cy);
+                    screenW = snapshot.screenWidth;
+                    screenH = snapshot.screenHeight;
+                } finally {
+                    snapshot.recycle();
+                }
+                if (blocked != null) {
+                    return blocked;
+                }
+                JSONObject res = inputController.pinch(
+                        this, mainHandler, cx, cy, startDist, endDist, angleDeg,
+                        duration, screenW, screenH);
+                WindowCollector.invalidateRequestScope();
+                return res;
+            }, guard, duration + 4500L);
+        } catch (Throwable t) {
+            JSONObject mapped = mapA11yException(t);
+            if (mapped != null) {
+                return mapped;
+            }
+            throw t;
+        }
+    }
+
+    public JSONObject drag(int x1, int y1, int x2, int y2,
+                           long holdStartMs, long dwellEndMs, long durationMs) throws Exception {
+        final long hold = Math.max(50L, Math.min(holdStartMs <= 0L ? 300L : holdStartMs, 2000L));
+        final long dwell = Math.max(0L, Math.min(dwellEndMs < 0L ? 150L : dwellEndMs, 2000L));
+        final long dur = Math.max(80L, Math.min(durationMs <= 0L ? 500L : durationMs, 3000L));
+        final long total = hold + dur + dwell;
+        final TraversalGuard guard = TraversalGuard.withTimeout(
+                TraversalGuard.DEFAULT_MAX_DEPTH,
+                TraversalGuard.DEFAULT_MAX_VISITED, total + 4000L);
+        try {
+            return runA11y(g -> {
+                WindowCollector.Snapshot snapshot = WindowCollector.collect(this, 0, false, "");
+                JSONObject blocked;
+                int screenW;
+                int screenH;
+                try {
+                    blocked = snapshot.checkActionSafety(x1, y1);
+                    if (blocked == null) {
+                        blocked = snapshot.checkActionSafety(x2, y2);
+                    }
+                    screenW = snapshot.screenWidth;
+                    screenH = snapshot.screenHeight;
+                } finally {
+                    snapshot.recycle();
+                }
+                if (blocked != null) {
+                    return blocked;
+                }
+                JSONObject res = inputController.drag(
+                        this, mainHandler, x1, y1, x2, y2, hold, dwell, dur, screenW, screenH);
+                WindowCollector.invalidateRequestScope();
+                return res;
+            }, guard, total + 5000L);
+        } catch (Throwable t) {
+            JSONObject mapped = mapA11yException(t);
+            if (mapped != null) {
+                return mapped;
+            }
+            throw t;
+        }
     }
 
     public JSONObject tapByText(String query, boolean exact, int index, boolean longPress)
@@ -1223,28 +2429,47 @@ public class DroidAccessibilityService extends AccessibilityService {
         final String filter = packageFilter == null ? "" : packageFilter.trim();
         final boolean rawMode = raw;
         final int targetDisplay = Math.max(0, display);
-        return runOnMain(
-                () -> tapByTextOnMain(q, exactMatch, wanted, isLong, filter, rawMode,
-                        targetDisplay), 10000);
+        final TraversalGuard guard = TraversalGuard.withTimeout(
+                TraversalGuard.DEFAULT_MAX_DEPTH,
+                rawMode ? TraversalGuard.DEFAULT_RAW_MAX_VISITED
+                        : TraversalGuard.DEFAULT_MAX_VISITED,
+                9500L);
+        try {
+            return runA11y(
+                    g -> tapByTextInWorker(q, exactMatch, wanted, isLong, filter, rawMode,
+                            targetDisplay, g),
+                    guard, 10000L);
+        } catch (Throwable t) {
+            JSONObject mapped = mapA11yException(t);
+            if (mapped != null) {
+                return mapped;
+            }
+            throw t;
+        }
     }
 
-    private JSONObject tapByTextOnMain(String query, boolean exact, int index, boolean longPress,
-                                       String packageFilter, boolean raw, int display)
-            throws JSONException {
-        List<WindowEntry> entries = collectWindowEntries(display, raw, packageFilter);
-        List<NodeMatch> matches = new ArrayList<>();
+    private JSONObject tapByTextInWorker(String query, boolean exact, int index, boolean longPress,
+                                         String packageFilter, boolean raw, int display,
+                                         TraversalGuard guard) throws JSONException {
+        WindowCollector.Snapshot snapshot =
+                WindowCollector.collect(this, display, raw, packageFilter);
+        List<TreeWalker.NodeMatch> matches = new ArrayList<>();
         try {
-            List<WindowEntry> included = includedEntries(entries);
-            JSONArray windows = windowsJson(entries);
+            JSONObject safety = snapshot.checkActionSafety(-1, -1);
+            if (safety != null) {
+                SnapshotCache.clear(display);
+                return safety;
+            }
+            List<WindowCollector.WindowEntry> included = snapshot.includedEntries();
+            JSONArray windows = WindowCollector.windowsJson(snapshot.entries);
             if (included.isEmpty()) {
                 JSONObject error = Json.error(packageFilter.isEmpty()
                         ? "no_active_window" : "package_window_not_found");
                 error.put("windows", windows);
                 return error;
             }
-            for (WindowEntry entry : included) {
-                collectFromRoot(entry.root, entry.id, entry.packageName, query, exact,
-                        matches, 100);
+            for (WindowCollector.WindowEntry entry : included) {
+                TreeWalker.collectFromRoot(entry, query, exact, raw, matches, 100, guard);
                 if (matches.size() >= 100) {
                     break;
                 }
@@ -1261,22 +2486,24 @@ public class DroidAccessibilityService extends AccessibilityService {
                 return error;
             }
 
-            NodeMatch match = matches.get(index);
+            TreeWalker.NodeMatch match = matches.get(index);
             AccessibilityNodeInfo node = match.node;
             Rect bounds = new Rect();
             node.getBoundsInScreen(bounds);
             boolean password = node.isPassword();
-            String label = password ? "[PASSWORD]" : trim(node.getText(), 300);
+            String label = password ? "[PASSWORD]" : TreeWalker.trim(node.getText(), 300);
             if (!password && label.isEmpty()) {
-                label = trim(node.getContentDescription(), 300);
+                label = TreeWalker.trim(node.getContentDescription(), 300);
             }
             if (!password && label.isEmpty()) {
-                label = aggregateChildText(node, 1, 100);
+                label = TreeWalker.aggregateChildText(node, 1, 100, guard);
             }
 
             boolean done = false;
             String method = "";
+            String gestureError = null;
             Rect actionBounds = new Rect(bounds);
+
             if (longPress && node.isLongClickable()) {
                 done = node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK);
                 method = "action_long_click";
@@ -1285,7 +2512,7 @@ public class DroidAccessibilityService extends AccessibilityService {
                 method = "action_click";
             }
             if (!done) {
-                AccessibilityNodeInfo ancestor = clickableAncestor(node, longPress);
+                AccessibilityNodeInfo ancestor = InputController.clickableAncestor(node, longPress);
                 if (ancestor != null) {
                     try {
                         Rect ancestorBounds = new Rect();
@@ -1295,20 +2522,47 @@ public class DroidAccessibilityService extends AccessibilityService {
                                 ? AccessibilityNodeInfo.ACTION_LONG_CLICK
                                 : AccessibilityNodeInfo.ACTION_CLICK);
                         method = "ancestor_action";
-                        if (!done && display == 0
-                                && ancestorBounds.width() > 0 && ancestorBounds.height() > 0) {
-                            done = gestureAt(ancestorBounds.centerX(), ancestorBounds.centerY(),
-                                    longPress);
-                            method = "ancestor_gesture";
+                        if (!done && display == 0) {
+                            Rect clipped = InputController.clipToScreenAndWindow(
+                                    ancestorBounds, match.windowBounds,
+                                    snapshot.screenWidth, snapshot.screenHeight);
+                            if (clipped != null) {
+                                int cx = InputController.clampX(
+                                        clipped.centerX(), snapshot.screenWidth);
+                                int cy = InputController.clampY(
+                                        clipped.centerY(), snapshot.screenHeight);
+                                JSONObject coordSafety = snapshot.checkActionSafety(cx, cy);
+                                if (coordSafety != null) {
+                                    return coordSafety;
+                                }
+                                JSONObject tapRes = inputController.tap(
+                                        this, mainHandler, cx, cy, longPress,
+                                        snapshot.screenWidth, snapshot.screenHeight);
+                                done = tapRes.optBoolean("ok", false);
+                                if (!done) {
+                                    gestureError = tapRes.optString("error", "action_rejected");
+                                }
+                                method = "ancestor_gesture";
+                            }
                         }
                     } finally {
-                        ancestor.recycle();
+                        WindowCollector.safeRecycle(ancestor);
                     }
                 }
             }
             if (!done && display > 0) {
-                // 副屏不能走 dispatchGesture（会落到主屏）；交给 HTTP 层用核心的
-                // input -d <id> 按坐标执行。
+                Rect clipped = InputController.clipToScreenAndWindow(
+                        actionBounds, match.windowBounds,
+                        snapshot.screenWidth, snapshot.screenHeight);
+                if (clipped == null) {
+                    return Json.error("out_of_screen_bounds");
+                }
+                int cx = InputController.clampX(clipped.centerX(), snapshot.screenWidth);
+                int cy = InputController.clampY(clipped.centerY(), snapshot.screenHeight);
+                JSONObject coordSafety = snapshot.checkActionSafety(cx, cy);
+                if (coordSafety != null) {
+                    return coordSafety;
+                }
                 JSONObject error = Json.error("gesture_requires_core");
                 error.put("matched", matches.size());
                 error.put("index", index);
@@ -1320,20 +2574,42 @@ public class DroidAccessibilityService extends AccessibilityService {
                 error.put("bounds", new JSONArray().put(actionBounds.left)
                         .put(actionBounds.top).put(actionBounds.right)
                         .put(actionBounds.bottom));
-                error.put("center", new JSONArray().put(actionBounds.centerX())
-                        .put(actionBounds.centerY()));
+                error.put("center", new JSONArray().put(cx).put(cy));
                 error.put("hint", "副屏坐标手势由虚拟屏核心执行");
                 return error;
             }
-            if (!done) {
+            if (!done && gestureError == null) {
                 if (bounds.width() <= 0 || bounds.height() <= 0) {
                     return Json.error("node_has_no_touch_area");
                 }
-                done = gestureAt(bounds.centerX(), bounds.centerY(), longPress);
+                Rect clipped = InputController.clipToScreenAndWindow(
+                        bounds, match.windowBounds,
+                        snapshot.screenWidth, snapshot.screenHeight);
+                if (clipped == null) {
+                    return Json.error("out_of_screen_bounds");
+                }
+                int cx = InputController.clampX(clipped.centerX(), snapshot.screenWidth);
+                int cy = InputController.clampY(clipped.centerY(), snapshot.screenHeight);
+                JSONObject coordSafety = snapshot.checkActionSafety(cx, cy);
+                if (coordSafety != null) {
+                    return coordSafety;
+                }
+                JSONObject tapRes = inputController.tap(
+                        this, mainHandler, cx, cy, longPress,
+                        snapshot.screenWidth, snapshot.screenHeight);
+                done = tapRes.optBoolean("ok", false);
+                if (!done) {
+                    gestureError = tapRes.optString("error", "action_rejected");
+                }
                 method = longPress ? "gesture_long_press" : "gesture_tap";
             }
 
-            JSONObject result = done ? Json.ok() : Json.error("action_rejected");
+            if (done) {
+                WindowCollector.invalidateRequestScope();
+            }
+            JSONObject result = done
+                    ? Json.ok()
+                    : Json.error(gestureError != null ? gestureError : "action_rejected");
             result.put("matched", matches.size());
             result.put("index", index);
             result.put("text", label);
@@ -1349,45 +2625,13 @@ public class DroidAccessibilityService extends AccessibilityService {
             result.put("center", new JSONArray().put(bounds.centerX()).put(bounds.centerY()));
             return result;
         } finally {
-            recycleMatches(matches);
-            recycleEntries(entries);
+            TreeWalker.recycleMatches(matches);
+            snapshot.recycle();
         }
-    }
-
-    /** 找最近的、可点击/可长按的祖先；返回值需要调用方 recycle。 */
-    private static AccessibilityNodeInfo clickableAncestor(AccessibilityNodeInfo node,
-                                                           boolean longPress) {
-        List<AccessibilityNodeInfo> chain = new ArrayList<>();
-        AccessibilityNodeInfo current = node;
-        AccessibilityNodeInfo found = null;
-        try {
-            for (int i = 0; i < 6; i++) {
-                AccessibilityNodeInfo parent = current.getParent();
-                if (parent == null) {
-                    break;
-                }
-                chain.add(parent);
-                if (longPress ? parent.isLongClickable() : parent.isClickable()) {
-                    found = parent;
-                    break;
-                }
-                current = parent;
-            }
-        } catch (Throwable ignored) {
-        }
-        for (AccessibilityNodeInfo item : chain) {
-            if (item != found) {
-                try {
-                    item.recycle();
-                } catch (Throwable ignored) {
-                }
-            }
-        }
-        return found;
     }
 
     // ------------------------------------------------------------------
-    // 输入
+    // 三级输入管线（ACTION_SET_TEXT -> DroidHandImeService -> 敏感剪贴板+ACTION_PASTE）
     // ------------------------------------------------------------------
 
     public JSONObject inputText(String value, int x, int y, boolean tapFirst) throws Exception {
@@ -1401,229 +2645,396 @@ public class DroidAccessibilityService extends AccessibilityService {
 
     public JSONObject inputText(String value, int x, int y, boolean tapFirst,
                                 String packageFilter, boolean raw, int display) throws Exception {
+        return inputText(value, x, y, tapFirst, packageFilter, raw, display,
+                false, false, true, false);
+    }
+
+    public JSONObject inputText(String value, int x, int y, boolean tapFirst,
+                                String packageFilter, boolean raw, int display,
+                                boolean clear, boolean submit, boolean imeLease,
+                                boolean restoreClipboard) throws Exception {
+        if (SafetyPolicy.isKillSwitchActive()) {
+            return Json.error("kill_switch_active");
+        }
         final String text = value == null ? "" : value;
         if (text.length() > 16000) {
             return Json.error("text_too_long");
         }
-        if (tapFirst && display <= 0) {
-            JSONObject tapped = tap(x, y, false);
+        final int targetDisplay = Math.max(0, display);
+        final String filter = packageFilter == null ? "" : packageFilter.trim();
+        final boolean rawMode = raw;
+        final int px = (x >= 0 && y >= 0) ? x : -1;
+        final int py = (x >= 0 && y >= 0) ? y : -1;
+
+        JSONObject safety = checkActionSafety(targetDisplay, tapFirst ? px : -1, tapFirst ? py : -1);
+        if (safety != null) {
+            return safety;
+        }
+        if (px >= 0 && py >= 0) {
+            JSONObject pwdSafety = checkPasswordSafety(targetDisplay, px, py, filter, rawMode);
+            if (pwdSafety != null) {
+                return pwdSafety;
+            }
+        }
+
+        if (tapFirst && targetDisplay <= 0 && px >= 0 && py >= 0) {
+            JSONObject tapped = tap(px, py, false);
             if (!tapped.optBoolean("ok")) {
                 return tapped;
             }
-            try {
-                Thread.sleep(220);
-            } catch (InterruptedException ignored) {
-                Thread.currentThread().interrupt();
-            }
+            waitForFocus(350L);
         }
-        // 副屏的坐标点击由 HTTP 层调用核心完成；这里仍用 x/y 定位输入框。
-        final int px = (tapFirst || display > 0) && x >= 0 && y >= 0 ? x : -1;
-        final int py = (tapFirst || display > 0) && x >= 0 && y >= 0 ? y : -1;
-        final String filter = packageFilter == null ? "" : packageFilter.trim();
-        final boolean rawMode = raw;
-        final int targetDisplay = Math.max(0, display);
-        return runOnMain(
-                () -> setTextOnMain(text, px, py, filter, rawMode, targetDisplay), 10000);
-    }
 
-    private JSONObject setTextOnMain(String value, int px, int py, String packageFilter, boolean raw,
-                                     int display)
-            throws JSONException {
-        List<WindowEntry> entries = collectWindowEntries(display, raw, packageFilter);
-        List<AccessibilityNodeInfo> pool = new ArrayList<>();
+        // Tier 1: ACTION_SET_TEXT（先不走剪贴板兜底，以便 Tier 2 IME 优先接入）
+        final TraversalGuard tier1Guard = TraversalGuard.withTimeout(
+                TraversalGuard.DEFAULT_MAX_DEPTH,
+                rawMode ? TraversalGuard.DEFAULT_RAW_MAX_VISITED
+                        : TraversalGuard.DEFAULT_MAX_VISITED,
+                9500L);
+        JSONObject tier1;
         try {
-            List<WindowEntry> included = includedEntries(entries);
-            JSONArray windows = windowsJson(entries);
-            if (included.isEmpty()) {
-                JSONObject error = Json.error(packageFilter.isEmpty()
-                        ? "no_active_window" : "package_window_not_found");
-                error.put("windows", windows);
-                return error;
-            }
-
-            AccessibilityNodeInfo target = null;
-            int targetWindow = -1;
-            String targetPackage = "";
-
-            if (px >= 0 && py >= 0) {
-                for (WindowEntry entry : included) {
-                    target = findEditableAt(entry.root, px, py, pool, true);
-                    if (target == null) {
-                        target = findEditableAt(entry.root, px, py, pool, false);
-                    }
-                    if (target != null) {
-                        targetWindow = entry.id;
-                        targetPackage = entry.packageName;
-                        break;
-                    }
-                }
-            }
-            if (target == null) {
-                for (WindowEntry entry : included) {
-                    AccessibilityNodeInfo focused =
-                            entry.root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
-                    if (focused != null) {
-                        pool.add(focused);
-                        if (focused.isEditable() && focused.isEnabled()) {
-                            target = focused;
-                            targetWindow = entry.id;
-                            targetPackage = entry.packageName;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (target == null) {
-                for (WindowEntry entry : included) {
-                    target = findFirstEditable(entry.root, pool, true);
-                    if (target == null) {
-                        target = findFirstEditable(entry.root, pool, false);
-                    }
-                    if (target != null) {
-                        targetWindow = entry.id;
-                        targetPackage = entry.packageName;
-                        break;
-                    }
-                }
-            }
-
-            if (target == null) {
-                JSONObject error = Json.error("no_editable_field");
-                error.put("hint", "先点击输入框，或传 x/y 指定输入框位置");
-                error.put("display", display);
-                error.put("windows", windows);
-                return error;
-            }
-            if (target.isPassword()) {
-                return Json.error("password_field_refused");
-            }
-            if (!target.isEnabled()) {
-                return Json.error("field_disabled");
-            }
-            if (!target.isFocused()) {
-                target.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
-            }
-
-            Bundle args = new Bundle();
-            args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value);
-            boolean accepted = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
-            String method = accepted ? "set_text" : "none";
-
-            boolean clipboardClearScheduled = false;
-            if (!accepted) {
-                // 自绘输入框/部分 WebView 拒绝 ACTION_SET_TEXT 时，回退剪贴板 + ACTION_PASTE。
+            tier1 = runA11y(g -> {
+                WindowCollector.Snapshot snapshot =
+                        WindowCollector.collect(this, targetDisplay, rawMode, filter);
                 try {
-                    final ClipboardManager clipboard =
-                            (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-                    if (clipboard != null) {
-                        clipboard.setPrimaryClip(ClipData.newPlainText("DroidHand", value));
-                        boolean pasted = target.performAction(AccessibilityNodeInfo.ACTION_PASTE);
-                        if (pasted) {
-                            accepted = true;
-                            method = "paste";
-                            clipboardClearScheduled = true;
-                            mainHandler.postDelayed(() -> {
-                                try {
-                                    clipboard.clearPrimaryClip();
-                                } catch (Throwable ignored) {
-                                }
-                            }, 400L);
-                        }
+                    JSONObject workerSafety = snapshot.checkActionSafety(px, py);
+                    if (workerSafety != null) {
+                        return workerSafety;
                     }
-                } catch (Throwable t) {
-                    Log.w(TAG, "clipboard paste fallback failed", t);
+                    return inputController.setTextInSnapshot(
+                            this, mainHandler, snapshot, text, px, py, filter,
+                            targetDisplay, clear, submit, restoreClipboard, false, g);
+                } finally {
+                    snapshot.recycle();
+                }
+            }, tier1Guard, 10000L);
+        } catch (Throwable t) {
+            JSONObject mapped = mapA11yException(t);
+            if (mapped != null) {
+                return mapped;
+            }
+            throw t;
+        }
+
+        String tier1Err = tier1.optString("error", "");
+        if ("protected_package_blocked".equals(tier1Err)
+                || "password_field_refused".equals(tier1Err)
+                || "field_disabled".equals(tier1Err)) {
+            return tier1;
+        }
+        if (tier1.optBoolean("ok", false)) {
+            if (submit && !tier1.optBoolean("submitted", false)) {
+                boolean fallbackEnter = tryEnterKeyFallback(targetDisplay);
+                tier1.put("submitted", fallbackEnter);
+                if (fallbackEnter) {
+                    tier1.put("submit_method", "vscreen_enter_key");
+                }
+            }
+            WindowCollector.invalidateRequestScope();
+            return tier1;
+        }
+
+        // Tier 2: DroidHandImeService（严格按 "switch IME -> tap/focus -> commitText" 顺序）
+        if (imeLease) {
+            JSONObject tier2 = tryImeInputOrdered(
+                    text, px, py, targetDisplay, filter, rawMode, clear, submit);
+            if (tier2 != null) {
+                String t2Err = tier2.optString("error", "");
+                if ("protected_package_blocked".equals(t2Err)
+                        || "password_field_blocked".equals(t2Err)
+                        || "password_field_refused".equals(t2Err)
+                        || "kill_switch_active".equals(t2Err)
+                        || tier2.optBoolean("ok", false)) {
+                    if (tier2.optBoolean("ok", false)) {
+                        tier2.put("display", targetDisplay);
+                        WindowCollector.invalidateRequestScope();
+                    }
+                    return tier2;
+                }
+            }
+        }
+
+        // Tier 3: 敏感剪贴板 + ACTION_PASTE（含 backup/restore，独立分配全新 TraversalGuard）
+        if (!"no_editable_field".equals(tier1Err)) {
+            final TraversalGuard tier3Guard = TraversalGuard.withTimeout(
+                    TraversalGuard.DEFAULT_MAX_DEPTH,
+                    rawMode ? TraversalGuard.DEFAULT_RAW_MAX_VISITED
+                            : TraversalGuard.DEFAULT_MAX_VISITED,
+                    9500L);
+            JSONObject tier3;
+            try {
+                tier3 = runA11y(g -> {
+                    WindowCollector.Snapshot snapshot =
+                            WindowCollector.collect(this, targetDisplay, rawMode, filter);
+                    try {
+                        JSONObject workerSafety = snapshot.checkActionSafety(px, py);
+                        if (workerSafety != null) {
+                            return workerSafety;
+                        }
+                        return inputController.setTextInSnapshot(
+                                this, mainHandler, snapshot, text, px, py, filter,
+                                targetDisplay, clear, submit, restoreClipboard, true, g);
+                    } finally {
+                        snapshot.recycle();
+                    }
+                }, tier3Guard, 10000L);
+            } catch (Throwable t) {
+                JSONObject mapped = mapA11yException(t);
+                if (mapped != null) {
+                    return mapped;
+                }
+                throw t;
+            }
+            if (tier3.optBoolean("ok", false) && submit && !tier3.optBoolean("submitted", false)) {
+                boolean fallbackEnter = tryEnterKeyFallback(targetDisplay);
+                tier3.put("submitted", fallbackEnter);
+                if (fallbackEnter) {
+                    tier3.put("submit_method", "vscreen_enter_key");
+                }
+            }
+            WindowCollector.invalidateRequestScope();
+            return tier3;
+        }
+
+        return tier1;
+    }
+
+    /** 严格执行 Tier 2 顺序：1. 切换 IME 租约 -> 2. 点击/聚焦输入框 -> 3. commitText。 */
+    private JSONObject tryImeInputOrdered(String text, int px, int py, int display,
+                                          String filter, boolean rawMode,
+                                          boolean clear, boolean submit) {
+        try {
+            // 1. Switch IME（若尚未切至 DroidHandImeService，向 VsCore 申请 8s 租约）
+            if (!DroidHandImeService.isSelectedAsDefault(this)
+                    || !DroidHandImeService.isConnected()) {
+                JSONObject lease = DroidHandImeService.ImeLeaseManager.acquireLease(
+                        this, DroidHandImeService.ImeLeaseManager.DEFAULT_LEASE_MS);
+                if (lease == null || !lease.optBoolean("ok", false)) {
+                    return null;
+                }
+                long waitBindDeadline = SystemClock.elapsedRealtime() + 700L;
+                while (!DroidHandImeService.isConnected()
+                        && SystemClock.elapsedRealtime() < waitBindDeadline) {
+                    try {
+                        Thread.sleep(35L);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return null;
+                    }
+                }
+            }
+            DroidHandImeService ime = DroidHandImeService.getInstance();
+            if (ime == null) {
+                return null;
+            }
+
+            // 2. Tap / Focus 目标输入框，触发 Android 将新 IME 绑定到 InputConnection
+            if (px >= 0 && py >= 0) {
+                JSONObject pwdSafety = checkPasswordSafety(display, px, py, filter, rawMode);
+                if (pwdSafety != null) {
+                    return pwdSafety;
+                }
+                if (display > 0) {
+                    JSONObject tapPayload = new JSONObject();
+                    tapPayload.put("action", "tap");
+                    tapPayload.put("x", px);
+                    tapPayload.put("y", py);
+                    VscreenManager.input(this, display, tapPayload);
+                } else {
+                    tap(px, py, false);
+                }
+                waitForFocus(450L);
+            } else {
+                TraversalGuard guard = TraversalGuard.withTimeout(
+                        TraversalGuard.DEFAULT_MAX_DEPTH,
+                        TraversalGuard.DEFAULT_MAX_VISITED, 2500L);
+                runA11y(g -> {
+                    WindowCollector.Snapshot snapshot =
+                            WindowCollector.collect(this, display, rawMode, filter);
+                    try {
+                        return InputController.focusEditableInSnapshot(snapshot, px, py, g);
+                    } finally {
+                        snapshot.recycle();
+                    }
+                }, guard, 3000L);
+                waitForFocus(300L);
+            }
+
+            long icDeadline = SystemClock.elapsedRealtime() + 300L;
+            while (ime.getCurrentInputConnection() == null
+                    && SystemClock.elapsedRealtime() < icDeadline) {
+                try {
+                    Thread.sleep(30L);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
                 }
             }
 
-            JSONObject result = accepted ? Json.ok() : Json.error("set_text_rejected");
-            if (!accepted) {
-                result.put("paste_attempted", true);
+            JSONObject postSafety = checkActionSafety(display, px, py);
+            if (postSafety != null) {
+                return postSafety;
             }
-            if (clipboardClearScheduled) {
-                result.put("clipboard_clear_scheduled", true);
+            if (px >= 0 && py >= 0) {
+                JSONObject postPwd = checkPasswordSafety(display, px, py, filter, rawMode);
+                if (postPwd != null) {
+                    return postPwd;
+                }
             }
-            result.put("method", method);
-            result.put("chars", value.length());
-            result.put("package", targetPackage);
-            result.put("display", display);
-            result.put("window", targetWindow);
-            result.put("class", simpleClass(target));
-            String view = viewId(target);
-            if (!view.isEmpty()) {
-                result.put("view", view);
+
+            // 3. Commit text via in-process DroidHandImeService（内部自带密码 inputType 与受保护包拦截）
+            // 在 commitText 之前记录 frameSeq / event 时间戳，确保后续 observation 等待新文本渲染落地
+            long preCommitFrameSeq = display > 0
+                    ? VscreenManager.currentFrameSeq(this, display) : 0L;
+            long preCommitEventAt = display == 0 ? lastAnyEventAtMs : 0L;
+            JSONObject committed = ime.commitText(text, clear, submit, 0);
+            if (committed != null && committed.optBoolean("ok", false)
+                    && (clear || submit || (text != null && !text.isEmpty()))) {
+                boolean settled = waitAfterImeCommit(
+                        display, preCommitFrameSeq, preCommitEventAt, submit);
+                Json.put(committed, "post_commit_settled", settled);
             }
-            Rect bounds = new Rect();
-            target.getBoundsInScreen(bounds);
-            result.put("center", new JSONArray().put(bounds.centerX()).put(bounds.centerY()));
-            return result;
-        } finally {
-            recycleAll(pool);
-            recycleEntries(entries);
+            return committed;
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 
-    private AccessibilityNodeInfo findEditableAt(AccessibilityNodeInfo node, int x, int y,
-                                                 List<AccessibilityNodeInfo> pool,
-                                                 boolean requireVisible) {
-        if (node == null) {
-            return null;
+    private boolean tryEnterKeyFallback(int display) {
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("action", "key");
+            payload.put("key", "enter");
+            JSONObject res = VscreenManager.input(this, Math.max(0, display), payload);
+            return res != null && res.optBoolean("ok", false);
+        } catch (Throwable ignored) {
+            return false;
         }
-        Rect bounds = new Rect();
-        node.getBoundsInScreen(bounds);
-        if (!bounds.contains(x, y)) {
-            return null;
+    }
+
+    public JSONObject blindInput(String text, int x, int y, boolean tapFirst,
+                                 boolean submit, boolean restoreClipboard, int display)
+            throws Exception {
+        if (SafetyPolicy.isKillSwitchActive()) {
+            return Json.error("kill_switch_active");
         }
-        if (node.isEditable() && node.isEnabled()
-                && (!requireVisible || node.isVisibleToUser())) {
-            return node;
+        String value = text == null ? "" : text;
+        if (ClipboardHelper.isTooLarge(value)) {
+            return Json.error("clipboard_too_large");
         }
-        int children = node.getChildCount();
-        for (int i = 0; i < children; i++) {
-            AccessibilityNodeInfo child = null;
+        int targetDisplay = Math.max(0, display);
+        int px = (x >= 0 && y >= 0) ? x : -1;
+        int py = (x >= 0 && y >= 0) ? y : -1;
+
+        JSONObject safety = checkActionSafety(targetDisplay, tapFirst ? px : -1, tapFirst ? py : -1);
+        if (safety != null) {
+            return safety;
+        }
+        if (px >= 0 && py >= 0) {
+            JSONObject pwd = checkPasswordSafety(targetDisplay, px, py, "", false);
+            if (pwd != null) {
+                return pwd;
+            }
+        }
+
+        if (targetDisplay == 0) {
+            // 主屏优先尝试隐形 IME（switch IME -> tap -> commitText），不可用则返回 priv_required 供 CLI 回退。
+            JSONObject imeRes = tryImeInputOrdered(value, px, py, 0, "", false, false, submit);
+            if (imeRes != null && (imeRes.optBoolean("ok", false)
+                    || "protected_package_blocked".equals(imeRes.optString("error"))
+                    || "password_field_blocked".equals(imeRes.optString("error"))
+                    || "password_field_refused".equals(imeRes.optString("error")))) {
+                WindowCollector.invalidateRequestScope();
+                return imeRes;
+            }
+            return Json.error("priv_required");
+        }
+
+        // 副屏盲输入：tap -> waitForFocus -> 剪贴板备份 -> 写入敏感剪贴板 -> paste -> 延时恢复/清理
+        if (tapFirst && px >= 0 && py >= 0) {
+            JSONObject tapPayload = new JSONObject();
+            tapPayload.put("action", "tap");
+            tapPayload.put("x", px);
+            tapPayload.put("y", py);
+            JSONObject tapped = VscreenManager.input(this, targetDisplay, tapPayload);
+            if (tapped == null || !tapped.optBoolean("ok", false)) {
+                return tapped != null ? tapped : Json.error("core_unreachable");
+            }
+            waitForFocus(450L);
+        }
+
+        JSONObject postSafety = checkActionSafety(targetDisplay, px, py);
+        if (postSafety != null) {
+            return postSafety;
+        }
+        if (px >= 0 && py >= 0) {
+            JSONObject postPwd = checkPasswordSafety(targetDisplay, px, py, "", false);
+            if (postPwd != null) {
+                return postPwd;
+            }
+        }
+
+        String backupText = null;
+        boolean backupSensitive = false;
+        boolean hasBackup = false;
+        if (restoreClipboard) {
             try {
-                child = node.getChild(i);
-                if (child == null) {
-                    continue;
-                }
-                pool.add(child);
-                AccessibilityNodeInfo found =
-                        findEditableAt(child, x, y, pool, requireVisible);
-                if (found != null) {
-                    return found;
+                JSONObject prev = VscreenManager.clipboardGet(this);
+                if (prev != null && prev.optBoolean("ok", false)) {
+                    backupText = prev.optString("text", "");
+                    backupSensitive = prev.optBoolean("sensitive", false);
+                    hasBackup = true;
                 }
             } catch (Throwable ignored) {
             }
         }
-        return null;
-    }
 
-    private AccessibilityNodeInfo findFirstEditable(AccessibilityNodeInfo node,
-                                                    List<AccessibilityNodeInfo> pool,
-                                                    boolean requireVisible) {
-        if (node == null) {
-            return null;
+        final long clipSeq = VSCREEN_CLIPBOARD_SEQ.incrementAndGet();
+        JSONObject clipSet = VscreenManager.clipboardSet(this, value, true);
+        if (clipSet == null || !clipSet.optBoolean("ok", false)) {
+            return clipSet != null ? clipSet : Json.error("clipboard_write_failed");
         }
-        if (node.isEditable() && node.isEnabled()
-                && (!requireVisible || node.isVisibleToUser())) {
-            return node;
+
+        JSONObject pastePayload = new JSONObject();
+        pastePayload.put("action", "key");
+        pastePayload.put("key", "paste");
+        JSONObject pasted = VscreenManager.input(this, targetDisplay, pastePayload);
+
+        boolean submitted = false;
+        if (pasted != null && pasted.optBoolean("ok", false) && submit) {
+            submitted = tryEnterKeyFallback(targetDisplay);
         }
-        int children = node.getChildCount();
-        for (int i = 0; i < children; i++) {
-            AccessibilityNodeInfo child = null;
+
+        final Context appCtx = getApplicationContext();
+        final boolean shouldRestore = hasBackup;
+        final String prevText = backupText;
+        final boolean prevSens = backupSensitive;
+        mainHandler.postDelayed(() -> {
+            if (VSCREEN_CLIPBOARD_SEQ.get() != clipSeq) {
+                return;
+            }
             try {
-                child = node.getChild(i);
-                if (child == null) {
-                    continue;
-                }
-                pool.add(child);
-                AccessibilityNodeInfo found = findFirstEditable(child, pool, requireVisible);
-                if (found != null) {
-                    return found;
+                if (shouldRestore) {
+                    VscreenManager.clipboardSet(appCtx, prevText, prevSens);
+                } else {
+                    VscreenManager.clipboardSet(appCtx, "", false);
                 }
             } catch (Throwable ignored) {
             }
+        }, ClipboardHelper.DEFAULT_CLEAR_DELAY_MS);
+
+        WindowCollector.invalidateRequestScope();
+        if (pasted == null) {
+            return Json.error("core_unreachable");
         }
-        return null;
+        pasted.put("method", "blind_paste_core");
+        pasted.put("chars", value.length());
+        pasted.put("display", targetDisplay);
+        pasted.put("clipboard_restore_scheduled", true);
+        if (submit) {
+            pasted.put("submitted", submitted);
+        }
+        return pasted;
     }
 
     // ------------------------------------------------------------------
@@ -1654,36 +3065,71 @@ public class DroidAccessibilityService extends AccessibilityService {
                     .put("notifications").put("quick_settings").put("power").put("lock"));
             return error;
         }
+        if (!ProtectedPackages.isKeyAllowedOnProtected(name)) {
+            JSONObject safety = checkActionSafety(0, -1, -1);
+            if (safety != null) {
+                return safety;
+            }
+        }
         final int globalAction = action;
-        return runOnMain(() -> {
-            boolean accepted = performGlobalAction(globalAction);
-            JSONObject result = accepted ? Json.ok() : Json.error("global_action_rejected");
-            result.put("key", name);
-            return result;
-        }, 5000);
+        final TraversalGuard guard = TraversalGuard.withTimeout(
+                TraversalGuard.DEFAULT_MAX_DEPTH,
+                TraversalGuard.DEFAULT_MAX_VISITED, 4500L);
+        try {
+            return runA11y(g -> {
+                boolean accepted = performGlobalAction(globalAction);
+                if (accepted) {
+                    WindowCollector.invalidateRequestScope();
+                }
+                JSONObject result = accepted ? Json.ok() : Json.error("global_action_rejected");
+                result.put("key", name);
+                return result;
+            }, guard, 5000L);
+        } catch (Throwable t) {
+            JSONObject mapped = mapA11yException(t);
+            if (mapped != null) {
+                return mapped;
+            }
+            throw t;
+        }
     }
 
     // ------------------------------------------------------------------
-    // 截图（Android 11+）
+    // 截图（Android 11+，自适应 350ms 限频 + 无外层 runOnMain）
     // ------------------------------------------------------------------
 
     public Bitmap takeScreenshotBitmap() throws Exception {
+        JSONObject safety = checkScreenshotSafety(Display.DEFAULT_DISPLAY);
+        if (safety != null) {
+            throw new IllegalStateException(
+                    safety.optString("error", "protected_package_blocked"));
+        }
         IllegalStateException last = null;
         for (int attempt = 0; attempt < 3; attempt++) {
+            if (!active) {
+                throw new IllegalStateException("screenshot_service_destroyed");
+            }
             try {
                 return takeScreenshotOnce();
             } catch (IllegalStateException failure) {
                 last = failure;
                 String message = failure.getMessage() == null ? "" : failure.getMessage();
-                boolean retryable = message.contains("screenshot_failed:2")
-                        || message.contains("screenshot_failed:3")
-                        || message.contains("screenshot_timeout")
-                        || message.contains("screenshot_unavailable");
-                if (!retryable || attempt == 2) {
+                if ("screenshot_failed:6".equals(message)
+                        || "secure_window_blocked".equals(message)) {
+                    throw new IllegalStateException("secure_window_blocked");
+                }
+                boolean retryable = "screenshot_failed:1".equals(message)
+                        || "screenshot_failed:3".equals(message)
+                        || "screenshot_timeout".equals(message)
+                        || "screenshot_unavailable".equals(message);
+                if (!retryable || attempt == 2 || !active) {
                     throw failure;
                 }
+                long backoffMs = "screenshot_failed:3".equals(message)
+                        ? SCREENSHOT_MIN_INTERVAL_SLOW_MS
+                        : 500L * (attempt + 1);
                 try {
-                    Thread.sleep(500L * (attempt + 1));
+                    Thread.sleep(backoffMs);
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                     throw failure;
@@ -1694,86 +3140,125 @@ public class DroidAccessibilityService extends AccessibilityService {
     }
 
     private Bitmap takeScreenshotOnce() throws Exception {
-        final CountDownLatch latch = new CountDownLatch(1);
-        final AtomicReference<Bitmap> bitmapRef = new AtomicReference<>();
-        final AtomicReference<String> failureRef = new AtomicReference<>();
+        synchronized (screenshotRateLock) {
+            long minInterval = currentScreenshotIntervalMs;
+            long now = SystemClock.elapsedRealtime();
+            long elapsed = now - lastScreenshotAttemptMs;
+            if (lastScreenshotAttemptMs > 0L && elapsed >= 0L && elapsed < minInterval) {
+                long waitMs = minInterval - elapsed;
+                try {
+                    Thread.sleep(waitMs);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("screenshot_interrupted");
+                }
+            }
+            lastScreenshotAttemptMs = SystemClock.elapsedRealtime();
+        }
+
+        final ScreenshotWaiter waiter = new ScreenshotWaiter();
+        activeScreenshotWaiters.add(waiter);
         try {
-            runOnMain(() -> {
+            if (!active) {
+                throw new IllegalStateException("screenshot_service_destroyed");
+            }
+            try {
                 takeScreenshot(Display.DEFAULT_DISPLAY, screenshotExecutor,
                         new AccessibilityService.TakeScreenshotCallback() {
                             @Override
-                            public void onSuccess(AccessibilityService.ScreenshotResult screenshot) {
+                            public void onSuccess(
+                                    AccessibilityService.ScreenshotResult screenshot) {
+                                if (Build.VERSION.SDK_INT >= 31) {
+                                    currentScreenshotIntervalMs = SCREENSHOT_MIN_INTERVAL_FAST_MS;
+                                }
                                 HardwareBuffer buffer = null;
+                                Bitmap wrapped = null;
                                 try {
                                     buffer = screenshot.getHardwareBuffer();
-                                    Bitmap wrapped = Bitmap.wrapHardwareBuffer(
+                                    if (waiter.abandoned.get()) {
+                                        return;
+                                    }
+                                    if (buffer == null) {
+                                        waiter.failureRef.set("bitmap_wrap_failed");
+                                        return;
+                                    }
+                                    wrapped = Bitmap.wrapHardwareBuffer(
                                             buffer, screenshot.getColorSpace());
                                     if (wrapped == null) {
-                                        failureRef.set("bitmap_wrap_failed");
+                                        waiter.failureRef.set("bitmap_wrap_failed");
+                                        return;
+                                    }
+                                    if (waiter.abandoned.get()) {
+                                        return;
+                                    }
+                                    Bitmap copy = wrapped.copy(Bitmap.Config.ARGB_8888, false);
+                                    if (copy == null) {
+                                        waiter.failureRef.set("bitmap_copy_failed");
+                                    } else if (waiter.abandoned.get()) {
+                                        copy.recycle();
                                     } else {
-                                        Bitmap copy = wrapped.copy(Bitmap.Config.ARGB_8888, false);
-                                        if (copy == null) {
-                                            failureRef.set("bitmap_copy_failed");
-                                        } else {
-                                            bitmapRef.set(copy);
-                                        }
+                                        waiter.bitmapRef.set(copy);
                                     }
                                 } catch (Throwable t) {
-                                    failureRef.set("screenshot_error:"
+                                    waiter.failureRef.set("screenshot_error:"
                                             + t.getClass().getSimpleName());
                                 } finally {
+                                    if (wrapped != null && !wrapped.isRecycled()) {
+                                        try {
+                                            wrapped.recycle();
+                                        } catch (Throwable ignored) {
+                                        }
+                                    }
                                     if (buffer != null) {
                                         try {
                                             buffer.close();
                                         } catch (Throwable ignored) {
                                         }
                                     }
-                                    latch.countDown();
+                                    waiter.latch.countDown();
                                 }
                             }
 
                             @Override
                             public void onFailure(int errorCode) {
-                                failureRef.set("screenshot_failed:" + errorCode);
-                                latch.countDown();
+                                if (errorCode == 3) {
+                                    currentScreenshotIntervalMs = SCREENSHOT_MIN_INTERVAL_SLOW_MS;
+                                }
+                                if (errorCode == 6) {
+                                    waiter.failureRef.set("secure_window_blocked");
+                                } else {
+                                    waiter.failureRef.set("screenshot_failed:" + errorCode);
+                                }
+                                waiter.latch.countDown();
                             }
                         });
-                return null;
-            }, 3000);
-        } catch (Throwable t) {
-            failureRef.set("screenshot_invoke_failed");
-            latch.countDown();
+            } catch (Throwable t) {
+                waiter.failureRef.compareAndSet(null, "screenshot_invoke_failed");
+                waiter.latch.countDown();
+            }
+
+            if (!waiter.latch.await(6000, TimeUnit.MILLISECONDS)) {
+                waiter.abandoned.set(true);
+                throw new IllegalStateException("screenshot_timeout");
+            }
+            String failure = waiter.failureRef.get();
+            if (failure != null) {
+                throw new IllegalStateException(failure);
+            }
+            Bitmap bitmap = waiter.bitmapRef.get();
+            if (bitmap == null) {
+                throw new IllegalStateException("screenshot_unavailable");
+            }
+            return bitmap;
+        } finally {
+            waiter.abandoned.set(true);
+            activeScreenshotWaiters.remove(waiter);
         }
-        if (!latch.await(6000, TimeUnit.MILLISECONDS)) {
-            throw new IllegalStateException("screenshot_timeout");
-        }
-        String failure = failureRef.get();
-        if (failure != null) {
-            throw new IllegalStateException(failure);
-        }
-        Bitmap bitmap = bitmapRef.get();
-        if (bitmap == null) {
-            throw new IllegalStateException("screenshot_unavailable");
-        }
-        return bitmap;
     }
 
     // ------------------------------------------------------------------
     // 应用
     // ------------------------------------------------------------------
-
-    /** 60 秒应用清单缓存；launch 与副屏 resolveLaunch 共用，避免每次全量枚举。 */
-    private List<AppIndex.Entry> launchableCached() {
-        long now = SystemClock.elapsedRealtime();
-        List<AppIndex.Entry> cached = launchableCache;
-        if (cached != null && now - launchableCacheAt < APP_CACHE_TTL_MS) {
-            return cached;
-        }
-        List<AppIndex.Entry> fresh = AppIndex.launchable(this);
-        launchableCache = fresh;
-        launchableCacheAt = now;
-        return fresh;
-    }
 
     /** 按包名或应用名启动应用。无障碍服务上下文可绕过后台启动 Activity 的限制。 */
     public JSONObject launchApp(String query) throws JSONException {
@@ -1781,27 +3266,33 @@ public class DroidAccessibilityService extends AccessibilityService {
         if (q.isEmpty()) {
             return Json.error("missing_query");
         }
-        List<AppIndex.Entry> launchable = launchableCached();
+        if (ProtectedPackages.isBlockedOrProtected(this, q)) {
+            return WindowCollector.protectedBlockedError(q);
+        }
+
+        List<AppIndex.Entry> launchable = AppIndex.filterLaunchable(AppIndex.getCached(this));
         AppIndex.Entry chosen = AppIndex.find(launchable, q);
         if (chosen == null) {
-            JSONObject error = Json.error("app_not_found");
-            error.put("query", q);
-            error.put("launchable_apps", launchable.size());
-            JSONArray candidates = new JSONArray();
-            String lower = q.toLowerCase(Locale.ROOT);
-            for (AppIndex.Entry entry : launchable) {
-                if (entry.label.toLowerCase(Locale.ROOT).contains(lower)
-                        || entry.packageName.toLowerCase(Locale.ROOT).contains(lower)) {
-                    JSONObject item = new JSONObject();
-                    item.put("package", entry.packageName);
-                    item.put("label", entry.label);
-                    candidates.put(item);
-                    if (candidates.length() >= 5) {
-                        break;
-                    }
-                }
-            }
-            error.put("candidates", candidates);
+            launchable = AppIndex.filterLaunchable(AppIndex.refresh(this));
+            chosen = AppIndex.find(launchable, q);
+        }
+        if (chosen == null) {
+            return buildAppNotFoundError(q, launchable);
+        }
+        if (ProtectedPackages.isBlockedOrProtected(this, chosen.packageName)) {
+            return WindowCollector.protectedBlockedError(chosen.packageName);
+        }
+
+        KeyguardManager km = null;
+        try {
+            km = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
+        } catch (Throwable ignored) {
+        }
+        if (km != null && km.isKeyguardLocked()) {
+            JSONObject error = Json.error("keyguard_locked");
+            error.put("package", chosen.packageName);
+            error.put("label", chosen.label);
+            error.put("hint", "设备处于锁屏状态，请先解锁后再启动应用");
             return error;
         }
 
@@ -1824,11 +3315,100 @@ public class DroidAccessibilityService extends AccessibilityService {
         }
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                 | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
-        startActivity(intent);
+
+        String preLaunchPkg = currentForegroundPackage();
+        try {
+            startActivity(intent);
+        } catch (ActivityNotFoundException e) {
+            JSONObject error = Json.error("app_not_launchable");
+            error.put("package", chosen.packageName);
+            error.put("label", chosen.label);
+            error.put("detail", String.valueOf(e.getMessage()));
+            return error;
+        } catch (SecurityException e) {
+            JSONObject error = Json.error("launch_security_exception");
+            error.put("package", chosen.packageName);
+            error.put("label", chosen.label);
+            error.put("detail", String.valueOf(e.getMessage()));
+            return error;
+        } catch (Throwable t) {
+            JSONObject error = Json.error("launch_failed");
+            error.put("package", chosen.packageName);
+            error.put("label", chosen.label);
+            error.put("detail", t.getClass().getSimpleName() + ": " + t.getMessage());
+            return error;
+        }
+
+        if (!preLaunchPkg.isEmpty() && !preLaunchPkg.equals(chosen.packageName)) {
+            long deadline = SystemClock.elapsedRealtime() + LAUNCH_VERIFY_POLL_MS;
+            String currentPkg = preLaunchPkg;
+            while (SystemClock.elapsedRealtime() < deadline) {
+                try {
+                    Thread.sleep(100L);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+                if (km != null && km.isKeyguardLocked()) {
+                    JSONObject error = Json.error("keyguard_locked");
+                    error.put("package", chosen.packageName);
+                    error.put("label", chosen.label);
+                    return error;
+                }
+                currentPkg = currentForegroundPackage();
+                if (!currentPkg.equals(preLaunchPkg) || chosen.packageName.equals(currentPkg)) {
+                    break;
+                }
+            }
+            if (!currentPkg.isEmpty() && currentPkg.equals(preLaunchPkg)) {
+                JSONObject error = Json.error("launch_blocked_by_bal_or_keyguard");
+                error.put("package", chosen.packageName);
+                error.put("label", chosen.label);
+                error.put("foreground_package", currentPkg);
+                error.put("hint", "应用启动可能被系统后台弹出界面（BAL）或锁屏拦截，请在系统设置中允许 DroidHand 后台弹出界面");
+                return error;
+            }
+        }
+
+        WindowCollector.invalidateRequestScope();
         JSONObject result = Json.ok();
         result.put("package", chosen.packageName);
         result.put("label", chosen.label);
         return result;
+    }
+
+    private String currentForegroundPackage() {
+        AccessibilityNodeInfo root = null;
+        try {
+            root = getRootInActiveWindow();
+            if (root != null) {
+                String pkg = WindowCollector.str(root.getPackageName()).trim();
+                if (!pkg.isEmpty()) {
+                    return pkg;
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            WindowCollector.safeRecycle(root);
+        }
+        return lastEventPackage == null ? "" : lastEventPackage;
+    }
+
+    private JSONObject buildAppNotFoundError(String query, List<AppIndex.Entry> launchable)
+            throws JSONException {
+        JSONObject error = Json.error("app_not_found");
+        error.put("query", query);
+        error.put("launchable_apps", launchable.size());
+        JSONArray candidates = new JSONArray();
+        List<AppIndex.Entry> matched = AppIndex.findCandidates(this, launchable, query, 5);
+        for (AppIndex.Entry entry : matched) {
+            JSONObject item = new JSONObject();
+            item.put("package", entry.packageName);
+            item.put("label", entry.label);
+            candidates.put(item);
+        }
+        error.put("candidates", candidates);
+        return error;
     }
 
     // ------------------------------------------------------------------
@@ -1841,47 +3421,68 @@ public class DroidAccessibilityService extends AccessibilityService {
 
     public JSONObject currentWindow(int display) throws Exception {
         final int targetDisplay = Math.max(0, display);
-        return runOnMain(() -> {
-            List<WindowEntry> entries = collectWindowEntries(targetDisplay, false, "");
-            try {
-                List<WindowEntry> included = includedEntries(entries);
-                JSONArray windows = windowsJson(entries);
-                if (included.isEmpty()) {
-                    JSONObject error = Json.error("no_active_window");
-                    error.put("display", targetDisplay);
-                    error.put("windows", windows);
-                    return error;
-                }
-                String topPackage = preferredPackage(included);
-                JSONObject result = Json.ok();
-                result.put("package", topPackage);
-                result.put("activity", lastEventPackage.equals(topPackage) ? lastEventClass : "");
-                result.put("display", targetDisplay);
-                result.put("screen", screenSizeJson(targetDisplay));
-                result.put("windowCount", included.size());
-                result.put("windows", windows);
-                AccessibilityNodeInfo focused = null;
-                for (WindowEntry entry : included) {
-                    focused = entry.root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+        final TraversalGuard guard = TraversalGuard.withTimeout(
+                TraversalGuard.DEFAULT_MAX_DEPTH,
+                TraversalGuard.DEFAULT_MAX_VISITED, 7500L);
+        try {
+            return runA11y(g -> {
+                WindowCollector.Snapshot snapshot =
+                        WindowCollector.collect(this, targetDisplay, false, "");
+                try {
+                    if (snapshot.hasProtectedPackage()) {
+                        SnapshotCache.clear(targetDisplay);
+                        return WindowCollector.protectedBlockedError(snapshot.protectedPackage);
+                    }
+                    if (snapshot.hostActiveOrFocused) {
+                        SnapshotCache.clear(targetDisplay);
+                        return WindowCollector.hostBlockedError();
+                    }
+                    List<WindowCollector.WindowEntry> included = snapshot.includedEntries();
+                    JSONArray windows = WindowCollector.windowsJson(snapshot.entries);
+                    if (included.isEmpty()) {
+                        JSONObject error = Json.error("no_active_window");
+                        error.put("display", targetDisplay);
+                        error.put("windows", windows);
+                        return error;
+                    }
+                    String topPackage = WindowCollector.preferredPackage(included);
+                    JSONObject result = Json.ok();
+                    result.put("package", topPackage);
+                    result.put("activity", lastEventPackage.equals(topPackage) ? lastEventClass : "");
+                    result.put("display", targetDisplay);
+                    result.put("screen", WindowCollector.screenSizeJson(this, targetDisplay));
+                    result.put("windowCount", included.size());
+                    result.put("windows", windows);
+                    result.put("rev", SnapshotCache.currentRev(targetDisplay));
+                    AccessibilityNodeInfo focused = null;
+                    for (WindowCollector.WindowEntry entry : included) {
+                        focused = entry.root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+                        if (focused != null) {
+                            break;
+                        }
+                    }
                     if (focused != null) {
-                        break;
+                        try {
+                            result.put("input_focused", focused.isEditable());
+                            result.put("password_field", focused.isPassword());
+                        } finally {
+                            WindowCollector.safeRecycle(focused);
+                        }
+                    } else {
+                        result.put("input_focused", false);
                     }
+                    return result;
+                } finally {
+                    snapshot.recycle();
                 }
-                if (focused != null) {
-                    try {
-                        result.put("input_focused", focused.isEditable());
-                        result.put("password_field", focused.isPassword());
-                    } finally {
-                        focused.recycle();
-                    }
-                } else {
-                    result.put("input_focused", false);
-                }
-                return result;
-            } finally {
-                recycleEntries(entries);
+            }, guard, 8000L);
+        } catch (Throwable t) {
+            JSONObject mapped = mapA11yException(t);
+            if (mapped != null) {
+                return mapped;
             }
-        }, 8000);
+            throw t;
+        }
     }
 
     /** 只解析启动目标，不真正启动；供副屏启动接口换取 component。 */
@@ -1890,28 +3491,20 @@ public class DroidAccessibilityService extends AccessibilityService {
         if (q.isEmpty()) {
             return Json.error("missing_query");
         }
-        List<AppIndex.Entry> launchable = launchableCached();
+        if (ProtectedPackages.isBlockedOrProtected(this, q)) {
+            return WindowCollector.protectedBlockedError(q);
+        }
+        List<AppIndex.Entry> launchable = AppIndex.filterLaunchable(AppIndex.getCached(this));
         AppIndex.Entry chosen = AppIndex.find(launchable, q);
         if (chosen == null) {
-            JSONObject error = Json.error("app_not_found");
-            error.put("query", q);
-            error.put("launchable_apps", launchable.size());
-            JSONArray candidates = new JSONArray();
-            String lower = q.toLowerCase(Locale.ROOT);
-            for (AppIndex.Entry entry : launchable) {
-                if (entry.label.toLowerCase(Locale.ROOT).contains(lower)
-                        || entry.packageName.toLowerCase(Locale.ROOT).contains(lower)) {
-                    JSONObject item = new JSONObject();
-                    item.put("package", entry.packageName);
-                    item.put("label", entry.label);
-                    candidates.put(item);
-                    if (candidates.length() >= 5) {
-                        break;
-                    }
-                }
-            }
-            error.put("candidates", candidates);
-            return error;
+            launchable = AppIndex.filterLaunchable(AppIndex.refresh(this));
+            chosen = AppIndex.find(launchable, q);
+        }
+        if (chosen == null) {
+            return buildAppNotFoundError(q, launchable);
+        }
+        if (ProtectedPackages.isBlockedOrProtected(this, chosen.packageName)) {
+            return WindowCollector.protectedBlockedError(chosen.packageName);
         }
         String component = "";
         if (chosen.component != null) {

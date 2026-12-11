@@ -15,6 +15,18 @@ final class BridgeToken {
         String token = prefs.getString(MainActivity.KEY_TOKEN, "");
         if (token != null && token.matches("[0-9a-f]{64}")) return token;
         // Also replaces the shared default on upgrades from older builds.
+        token = generateToken();
+        prefs.edit().putString(MainActivity.KEY_TOKEN, token).commit();
+        return token;
+    }
+
+    static synchronized String reset(SharedPreferences prefs) {
+        String token = generateToken();
+        prefs.edit().putString(MainActivity.KEY_TOKEN, token).commit();
+        return token;
+    }
+
+    private static String generateToken() {
         byte[] bytes = new byte[32];
         RANDOM.nextBytes(bytes);
         char[] encoded = new char[bytes.length * 2];
@@ -22,8 +34,6 @@ final class BridgeToken {
             encoded[2 * i] = HEX[(bytes[i] & 0xff) >>> 4];
             encoded[2 * i + 1] = HEX[bytes[i] & 0xf];
         }
-        token = new String(encoded);
-        prefs.edit().putString(MainActivity.KEY_TOKEN, token).apply();
-        return token;
+        return new String(encoded);
     }
 }

@@ -2,6 +2,7 @@ package com.local.droidhand;
 
 import android.app.Activity;
 import android.content.ClipData;
+import android.content.ClipDescription;
 import android.content.ClipboardManager;
 import android.content.ComponentName;
 import android.content.Context;
@@ -12,6 +13,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PersistableBundle;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.view.View;
@@ -39,14 +41,21 @@ public class MainActivity extends Activity {
 
     private TextView tvA11yStatus;
     private TextView tvServerStatus;
+    private TextView tvServerError;
     private TextView tvEndpoint;
     private TextView tvToken;
     private TextView tvOutput;
     private TextView tvVscreenStatus;
     private TextView tvVscreenDetail;
+    private TextView tvKillSwitchStatus;
+    private TextView tvImeStatus;
+    private TextView tvNotifStatus;
     private Button btnVscreenDestroy;
+    private Button btnToggleKillSwitch;
+    private Button btnToggleToken;
     private Switch swServer;
     private boolean updatingSwitch;
+    private boolean tokenVisible;
     private volatile boolean vscreenRefreshing;
     private long lastVscreenPoll;
 
@@ -69,29 +78,43 @@ public class MainActivity extends Activity {
 
         tvA11yStatus = findViewById(R.id.tv_a11y_status);
         tvServerStatus = findViewById(R.id.tv_server_status);
+        tvServerError = findViewById(R.id.tv_server_error);
         tvEndpoint = findViewById(R.id.tv_endpoint);
         tvToken = findViewById(R.id.tv_token);
         tvOutput = findViewById(R.id.tv_output);
         tvVscreenStatus = findViewById(R.id.tv_vscreen_status);
         tvVscreenDetail = findViewById(R.id.tv_vscreen_detail);
+        tvKillSwitchStatus = findViewById(R.id.tv_kill_switch_status);
+        tvImeStatus = findViewById(R.id.tv_ime_status);
+        tvNotifStatus = findViewById(R.id.tv_notif_status);
         btnVscreenDestroy = findViewById(R.id.btn_vscreen_destroy);
+        btnToggleKillSwitch = findViewById(R.id.btn_toggle_kill_switch);
+        btnToggleToken = findViewById(R.id.btn_toggle_token);
         swServer = findViewById(R.id.sw_server);
 
         Button btnOpenA11y = findViewById(R.id.btn_open_a11y);
         Button btnSelfTest = findViewById(R.id.btn_selftest);
         Button btnCopyToken = findViewById(R.id.btn_copy_token);
+        Button btnResetToken = findViewById(R.id.btn_reset_token);
+        Button btnOpenIme = findViewById(R.id.btn_open_ime);
+        Button btnOpenNotifListener = findViewById(R.id.btn_open_notif_listener);
 
         btnOpenA11y.setOnClickListener(v -> openAccessibilitySettings());
         btnSelfTest.setOnClickListener(v -> runSelfTest());
+        btnToggleToken.setOnClickListener(v -> toggleTokenVisibility());
         btnCopyToken.setOnClickListener(v -> copyToken());
+        btnResetToken.setOnClickListener(v -> resetToken());
         btnVscreenDestroy.setOnClickListener(v -> destroyVscreen());
+        btnToggleKillSwitch.setOnClickListener(v -> toggleKillSwitch());
+        btnOpenIme.setOnClickListener(v -> openImeSettings());
+        btnOpenNotifListener.setOnClickListener(v -> openNotificationListenerSettings());
 
         swServer.setOnCheckedChangeListener((buttonView, isChecked) -> {
             if (updatingSwitch) {
                 return;
             }
             if (isChecked) {
-                startBridge();
+                startBridge(false);
             } else {
                 stopBridge();
             }
@@ -100,7 +123,7 @@ public class MainActivity extends Activity {
         requestNotificationPermission();
 
         if (prefs.getBoolean(KEY_SERVER_ON, false)) {
-            startBridge();
+            startBridge(false);
         }
         refreshStatus();
     }
@@ -144,18 +167,29 @@ public class MainActivity extends Activity {
         }
 
         int port = HttpBridgeService.getPort();
+        String bridgeErr = HttpBridgeService.getLastError();
         if (HttpBridgeService.isRunning()) {
             setStatus(tvServerStatus, "运行中 · " + port, R.color.ok);
-        } else if (!HttpBridgeService.getLastError().isEmpty()) {
+            tvServerError.setVisibility(View.GONE);
+        } else if (!bridgeErr.isEmpty()) {
             setStatus(tvServerStatus, "启动失败", R.color.bad);
+            String errText = "错误：" + bridgeErr;
+            if (!errText.equals(tvServerError.getText().toString())) {
+                tvServerError.setText(errText);
+            }
+            tvServerError.setVisibility(View.VISIBLE);
         } else {
             setStatus(tvServerStatus, "已停止", R.color.muted);
+            tvServerError.setVisibility(View.GONE);
         }
 
         int displayPort = port > 0 ? port : prefs.getInt(KEY_PORT, DEFAULT_PORT);
-        tvEndpoint.setText("http://127.0.0.1:" + displayPort + "/");
-        String token = BridgeToken.get(prefs);
-        tvToken.setText(token);
+        String endpointText = "http://127.0.0.1:" + displayPort + "/";
+        if (!endpointText.equals(tvEndpoint.getText().toString())) {
+            tvEndpoint.setText(endpointText);
+        }
+
+        renderToken();
 
         boolean serverOn = HttpBridgeService.isRunning();
         if (swServer.isChecked() != serverOn) {
@@ -163,7 +197,105 @@ public class MainActivity extends Activity {
             swServer.setChecked(serverOn);
             updatingSwitch = false;
         }
+        refreshSafetyAndExtensions();
         refreshVscreenStatus();
+    }
+
+    private void refreshSafetyAndExtensions() {
+        boolean killActive = SafetyPolicy.isKillSwitchActive();
+        if (killActive) {
+            setStatus(tvKillSwitchStatus, "已急停 · 写入熔断", R.color.bad);
+            if (!"恢复 AI".equals(btnToggleKillSwitch.getText().toString())) {
+                btnToggleKillSwitch.setText("恢复 AI");
+            }
+        } else {
+            setStatus(tvKillSwitchStatus, "正常放行", R.color.ok);
+            if (!"急停 AI".equals(btnToggleKillSwitch.getText().toString())) {
+                btnToggleKillSwitch.setText("急停 AI");
+            }
+        }
+
+        boolean imeSelected = DroidHandImeService.isSelectedAsDefault(this);
+        boolean imeEnabled = imeSelected || DroidHandImeService.isEnabledInSettings(this);
+        if (imeSelected) {
+            setStatus(tvImeStatus, "当前默认", R.color.ok);
+        } else if (imeEnabled) {
+            setStatus(tvImeStatus, "已启用 · 待命", R.color.ok);
+        } else {
+            setStatus(tvImeStatus, "未启用", R.color.muted);
+        }
+
+        boolean notifConnected = DroidNotificationListener.isConnected();
+        boolean notifEnabled = notifConnected
+                || DroidNotificationListener.isEnabledInSettings(this);
+        if (notifConnected) {
+            setStatus(tvNotifStatus, "已连接", R.color.ok);
+        } else if (notifEnabled) {
+            setStatus(tvNotifStatus, "已授权 · 未连接", R.color.warn);
+        } else {
+            setStatus(tvNotifStatus, "未开启", R.color.muted);
+        }
+    }
+
+    private void toggleKillSwitch() {
+        boolean nowActive = SafetyPolicy.toggleKillSwitch();
+        HttpBridgeService.refreshNotification(this);
+        refreshSafetyAndExtensions();
+        Toast.makeText(this,
+                nowActive ? "已触发急停：所有 AI 写入已熔断" : "已恢复 AI 控制",
+                Toast.LENGTH_SHORT).show();
+    }
+
+    private void openImeSettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_INPUT_METHOD_SETTINGS));
+            Toast.makeText(this, "请在列表中启用 DroidHand 隐形输入法", Toast.LENGTH_LONG).show();
+        } catch (Throwable t) {
+            try {
+                startActivity(new Intent(Settings.ACTION_SETTINGS));
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void openNotificationListenerSettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
+            Toast.makeText(this, "请在列表中授权 DroidHand 通知监听", Toast.LENGTH_LONG).show();
+        } catch (Throwable t) {
+            try {
+                startActivity(new Intent(Settings.ACTION_SETTINGS));
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void renderToken() {
+        String token = BridgeToken.get(prefs);
+        String displayed = tokenVisible ? token : maskToken(token);
+        if (!displayed.equals(tvToken.getText().toString())) {
+            tvToken.setText(displayed);
+        }
+        tvToken.setTextIsSelectable(tokenVisible);
+        String toggleLabel = tokenVisible ? "隐藏" : "显示";
+        if (!toggleLabel.equals(btnToggleToken.getText().toString())) {
+            btnToggleToken.setText(toggleLabel);
+        }
+    }
+
+    static String maskToken(String token) {
+        if (token == null || token.isEmpty()) {
+            return "—";
+        }
+        if (token.length() <= 8) {
+            return "••••••••";
+        }
+        return token.substring(0, 4) + "••••" + token.substring(token.length() - 4);
+    }
+
+    private void toggleTokenVisibility() {
+        tokenVisible = !tokenVisible;
+        renderToken();
     }
 
     // ------------------------------------------------------------------
@@ -279,7 +411,9 @@ public class MainActivity extends Activity {
     }
 
     private void setStatus(TextView view, String text, int colorRes) {
-        view.setText(text);
+        if (!text.equals(view.getText().toString())) {
+            view.setText(text);
+        }
         view.setTextColor(getColor(colorRes));
     }
 
@@ -312,9 +446,12 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void startBridge() {
+    private void startBridge(boolean reloadToken) {
         try {
             Intent intent = new Intent(this, HttpBridgeService.class);
+            if (reloadToken) {
+                intent.setAction(HttpBridgeService.ACTION_RELOAD_TOKEN);
+            }
             if (Build.VERSION.SDK_INT >= 26) {
                 startForegroundService(intent);
             } else {
@@ -345,11 +482,34 @@ public class MainActivity extends Activity {
             ClipboardManager clipboard =
                     (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
             if (clipboard != null) {
-                clipboard.setPrimaryClip(ClipData.newPlainText("DroidHand token", token));
+                ClipData clip = ClipData.newPlainText("DroidHand token", token);
+                if (Build.VERSION.SDK_INT >= 33) {
+                    PersistableBundle extras = new PersistableBundle();
+                    extras.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true);
+                    clip.getDescription().setExtras(extras);
+                }
+                clipboard.setPrimaryClip(clip);
                 Toast.makeText(this, "Token 已复制", Toast.LENGTH_SHORT).show();
             }
         } catch (Throwable t) {
             Toast.makeText(this, "复制失败：" + t.getMessage(), Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void resetToken() {
+        try {
+            BridgeToken.reset(prefs);
+            renderToken();
+            boolean bridgeActive = HttpBridgeService.isRunning()
+                    || prefs.getBoolean(KEY_SERVER_ON, false);
+            if (bridgeActive) {
+                startBridge(true);
+                Toast.makeText(this, "Token 已重置，本地桥已重载", Toast.LENGTH_SHORT).show();
+            } else {
+                Toast.makeText(this, "Token 已重置", Toast.LENGTH_SHORT).show();
+            }
+        } catch (Throwable t) {
+            Toast.makeText(this, "重置失败：" + t.getMessage(), Toast.LENGTH_SHORT).show();
         }
     }
 

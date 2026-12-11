@@ -4,4 +4,6 @@
     <string name="accessibility_label">DroidHand 设备控制</string>
     <string name="accessibility_summary">本机自动化：读屏、点击、输入、滑动、打开应用</string>
     <string name="accessibility_description">DroidHand 提供仅监听 127.0.0.1 的本地自动化接口：读取当前屏幕的可见控件结构，按坐标或文字点击、长按、滑动，向输入框写入文字，以及按包名或应用名打开应用。所有数据只在本机处理，不会上传。</string>
+    <string name="ime_label">DroidHand 隐形输入法</string>
+    <string name="notification_listener_label">DroidHand 通知监听</string>
 </resources>
