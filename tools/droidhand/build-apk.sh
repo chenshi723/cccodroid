@@ -100,8 +100,8 @@ if [ -z "$JAVA_HOME_DIR" ] || [ ! -f "$JDK_JMOD" ]; then
   exit 1
 fi
 
-VERSION_CODE="${VERSION_CODE:-8}"
-VERSION_NAME="${VERSION_NAME:-1.2.2}"
+VERSION_CODE="${VERSION_CODE:-10}"
+VERSION_NAME="${VERSION_NAME:-1.3.2}"
 KEYSTORE="${DROIDHAND_KEYSTORE:-$B/build/droidhand-debug.keystore}"
 ALIAS="${DROIDHAND_KEY_ALIAS:-droidhand-debug}"
 JDK_LIB="$B/build/jdkbase.jar"

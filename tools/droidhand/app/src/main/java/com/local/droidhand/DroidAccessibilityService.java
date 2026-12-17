@@ -2,32 +2,40 @@ package com.local.droidhand;
 
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.AccessibilityServiceInfo;
+import android.app.ActivityOptions;
 import android.app.KeyguardManager;
+import android.app.PendingIntent;
 import android.content.ActivityNotFoundException;
 import android.content.ClipboardManager;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.LauncherApps;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Rect;
 import android.hardware.HardwareBuffer;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Process;
 import android.os.SystemClock;
 import android.util.Base64;
 import android.util.Log;
 import android.view.Display;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
 
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -775,6 +783,75 @@ public class DroidAccessibilityService extends AccessibilityService {
         }
     }
 
+    /**
+     * 跨包名防误点保护：在点击/输入/滑动落点前，核对目标屏幕实时前台窗口（及落点顶层窗口）
+     * 是否仍属于期望包名；若用户已切走应用，立即清快照缓存并返回 409 foreground_package_changed。
+     */
+    public JSONObject checkForegroundPackage(int display, String expectedPackage, int x, int y) {
+        final String expected = expectedPackage == null ? "" : expectedPackage.trim();
+        if (expected.isEmpty()) {
+            return null;
+        }
+        final int targetDisplay = Math.max(0, display);
+        TraversalGuard guard = TraversalGuard.withTimeout(
+                TraversalGuard.DEFAULT_MAX_DEPTH,
+                TraversalGuard.DEFAULT_MAX_VISITED, 4000L);
+        try {
+            return runA11y(g -> {
+                WindowCollector.Snapshot snapshot =
+                        WindowCollector.collect(this, targetDisplay, false, "");
+                try {
+                    JSONObject safety = snapshot.checkActionSafety(x, y);
+                    if (safety != null) {
+                        SnapshotCache.clear(targetDisplay);
+                        return safety;
+                    }
+                    List<WindowCollector.WindowEntry> included = snapshot.includedEntries();
+                    String actual = "";
+                    if (x >= 0 && y >= 0) {
+                        for (WindowCollector.WindowEntry entry : included) {
+                            if (entry.bounds.contains(x, y) && !entry.packageName.isEmpty()) {
+                                actual = entry.packageName;
+                                break;
+                            }
+                        }
+                    }
+                    if (actual.isEmpty()) {
+                        actual = WindowCollector.preferredPackage(included);
+                    }
+                    if (actual.isEmpty()) {
+                        for (WindowCollector.WindowEntry entry : snapshot.entries) {
+                            if (entry.packageName != null && !entry.packageName.isEmpty()
+                                    && (entry.active || entry.focused
+                                    || (x >= 0 && y >= 0 && entry.bounds.contains(x, y)))) {
+                                actual = entry.packageName;
+                                break;
+                            }
+                        }
+                    }
+                    if (expected.equals(actual)) {
+                        return null;
+                    }
+                    SnapshotCache.clear(targetDisplay);
+                    JSONObject err = Json.error("foreground_package_changed");
+                    err.put("display", targetDisplay);
+                    err.put("expected_package", expected);
+                    err.put("actual_package", actual);
+                    err.put("hint", "目标屏幕前台应用已切换为 "
+                            + (actual.isEmpty() ? "<unknown>" : actual)
+                            + "（原快照为 " + expected
+                            + "），已拦截以防误点；请重新 observe 后再操作");
+                    return err;
+                } finally {
+                    snapshot.recycle();
+                }
+            }, guard, 4500L);
+        } catch (Throwable t) {
+            Log.w(TAG, "checkForegroundPackage failed", t);
+            return safetyFailure(t);
+        }
+    }
+
     public JSONObject checkScreenshotSafety(int display) {
         final int targetDisplay = Math.max(0, display);
         TraversalGuard guard = TraversalGuard.withTimeout(
@@ -1031,6 +1108,104 @@ public class DroidAccessibilityService extends AccessibilityService {
         return new int[]{x, y};
     }
 
+    static boolean isValidScrollDirection(String direction) {
+        if (direction == null || direction.isEmpty()) {
+            return true;
+        }
+        switch (direction.trim().toLowerCase(Locale.ROOT)) {
+            case "down":
+            case "up":
+            case "left":
+            case "right":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /**
+     * 在容器外框内计算安全的滚动手势起止点：
+     * - direction 表示内容滚动语义（down=看下方内容，手指上划；up=看上方内容，手指下划）；
+     * - 自动按 12% 留白并避开系统侧滑返回/状态栏边缘，适配平板居中弹窗与分栏列表；
+     * - 返回 [x1, y1, x2, y2, rectLeft, rectTop, rectRight, rectBottom]。
+     */
+    static int[] computeScrollSwipe(Rect containerBounds, String rawDirection, float rawDistance,
+                                    int screenW, int screenH) {
+        int safeW = Math.max(1, screenW);
+        int safeH = Math.max(1, screenH);
+        Rect rect = new Rect(0, 0, safeW, safeH);
+        if (containerBounds != null) {
+            Rect clipped = new Rect(containerBounds);
+            if (clipped.intersect(0, 0, safeW, safeH)
+                    && clipped.width() >= 40 && clipped.height() >= 40) {
+                rect = clipped;
+            }
+        }
+        String dir = rawDirection == null || rawDirection.trim().isEmpty()
+                ? "down" : rawDirection.trim().toLowerCase(Locale.ROOT);
+        float dist = Math.max(0.15f, Math.min(rawDistance > 0f ? rawDistance : 0.65f, 0.90f));
+
+        int padX = Math.min(Math.max(16, Math.round(rect.width() * 0.12f)),
+                Math.max(1, rect.width() / 3));
+        int padY = Math.min(Math.max(16, Math.round(rect.height() * 0.12f)),
+                Math.max(1, rect.height() / 3));
+        int left = rect.left + padX;
+        int right = rect.right - padX;
+        int top = rect.top + padY;
+        int bottom = rect.bottom - padY;
+
+        int safeLeft = Math.max(left, 28);
+        int safeRight = Math.min(right, safeW - 28);
+        if (safeLeft < safeRight) {
+            left = safeLeft;
+            right = safeRight;
+        }
+        int safeTop = Math.max(top, 48);
+        int safeBottom = Math.min(bottom, safeH - 48);
+        if (safeTop < safeBottom) {
+            top = safeTop;
+            bottom = safeBottom;
+        }
+
+        int cx = (left + right) / 2;
+        int cy = (top + bottom) / 2;
+        int spanX = Math.max(20, right - left);
+        int spanY = Math.max(20, bottom - top);
+        int halfX = Math.max(20, Math.round(spanX * dist * 0.5f));
+        int halfY = Math.max(20, Math.round(spanY * dist * 0.5f));
+
+        int x1;
+        int y1;
+        int x2;
+        int y2;
+        if ("up".equals(dir)) {
+            x1 = cx;
+            y1 = Math.max(top, cy - halfY);
+            x2 = cx;
+            y2 = Math.min(bottom, cy + halfY);
+        } else if ("left".equals(dir)) {
+            x1 = Math.max(left, cx - halfX);
+            y1 = cy;
+            x2 = Math.min(right, cx + halfX);
+            y2 = cy;
+        } else if ("right".equals(dir)) {
+            x1 = Math.min(right, cx + halfX);
+            y1 = cy;
+            x2 = Math.max(left, cx - halfX);
+            y2 = cy;
+        } else {
+            x1 = cx;
+            y1 = Math.min(bottom, cy + halfY);
+            x2 = cx;
+            y2 = Math.max(top, cy - halfY);
+        }
+        x1 = InputController.clampX(x1, safeW);
+        y1 = InputController.clampY(y1, safeH);
+        x2 = InputController.clampX(x2, safeW);
+        y2 = InputController.clampY(y2, safeH);
+        return new int[]{x1, y1, x2, y2, rect.left, rect.top, rect.right, rect.bottom};
+    }
+
     /**
      * 通过无障碍 ACTION_CLICK / ACTION_LONG_CLICK 直接点击 @eN 对应节点（适配整行宽框网页控件）；
      * 若节点未找到或系统动作返回 false，返回 null 供上层无感回退坐标触摸。
@@ -1058,9 +1233,13 @@ public class DroidAccessibilityService extends AccessibilityService {
                     AccessibilityNodeInfo[] bestHolder = new AccessibilityNodeInfo[1];
                     int[] bestScore = new int[]{0};
                     List<WindowCollector.WindowEntry> included = snapshot.includedEntries();
-                    // 优先匹配相同 windowId，再兜底其余窗口
+                    // 仅允许匹配与快照条目同包名的实时窗口，防止前台切应用后误触发 a11y 点击
+                    String expectedPkg = entry.pkg == null ? "" : entry.pkg.trim();
                     for (int pass = 0; pass < 2; pass++) {
                         for (WindowCollector.WindowEntry win : included) {
+                            if (!expectedPkg.isEmpty() && !expectedPkg.equals(win.packageName)) {
+                                continue;
+                            }
                             boolean sameWin = (win.id == entry.windowId);
                             if ((pass == 0 && !sameWin) || (pass == 1 && sameWin)) {
                                 continue;
@@ -1368,11 +1547,13 @@ public class DroidAccessibilityService extends AccessibilityService {
                 : Math.min(limit, raw ? 2000 : 1000);
         final int effDepth = depth <= 0 ? TraversalGuard.DEFAULT_MAX_DEPTH
                 : Math.min(depth, TraversalGuard.DEFAULT_MAX_DEPTH);
-        final TraversalGuard guard = TraversalGuard.withTimeout(
+        final TraversalGuard guard = TraversalGuard.withSoftBudget(
                 effDepth,
                 raw ? TraversalGuard.DEFAULT_RAW_MAX_VISITED
                         : TraversalGuard.DEFAULT_MAX_VISITED,
-                9500L);
+                raw ? TraversalGuard.DEFAULT_RAW_SOFT_BUDGET_MS
+                        : TraversalGuard.DEFAULT_SOFT_BUDGET_MS);
+        final long hardTimeoutMs = raw ? 6000L : 3500L;
         if (important) {
             pushImportantViews();
         }
@@ -1403,7 +1584,7 @@ public class DroidAccessibilityService extends AccessibilityService {
                     Set<String> seen = new HashSet<>();
                     for (WindowCollector.WindowEntry entry : included) {
                         int remaining = Math.max(0, effLimit - rawNodes.size());
-                        if (remaining <= 0) {
+                        if (remaining <= 0 || g.shouldStopSoft()) {
                             break;
                         }
                         TreeWalker.walkCompact(entry.root, entry.id, entry.packageName,
@@ -1416,7 +1597,7 @@ public class DroidAccessibilityService extends AccessibilityService {
                 } finally {
                     snapshot.recycle();
                 }
-            }, guard, 10000L);
+            }, guard, hardTimeoutMs);
         } catch (Throwable t) {
             return new CompactSnapshotOutcome(null, safetyFailure(t));
         } finally {
@@ -1723,11 +1904,13 @@ public class DroidAccessibilityService extends AccessibilityService {
         final boolean rawMode = raw;
         final int targetDisplay = Math.max(0, display);
         final boolean textOnlyMode = textOnly;
-        final TraversalGuard guard = TraversalGuard.withTimeout(
+        final TraversalGuard guard = TraversalGuard.withSoftBudget(
                 depth,
                 rawMode ? TraversalGuard.DEFAULT_RAW_MAX_VISITED
                         : TraversalGuard.DEFAULT_MAX_VISITED,
-                9500L);
+                rawMode ? TraversalGuard.DEFAULT_RAW_SOFT_BUDGET_MS
+                        : TraversalGuard.DEFAULT_SOFT_BUDGET_MS);
+        final long hardTimeoutMs = rawMode ? 6000L : 3500L;
         if (important) {
             pushImportantViews();
         }
@@ -1735,7 +1918,7 @@ public class DroidAccessibilityService extends AccessibilityService {
             return runA11y(
                     g -> dumpTreeInWorker(limit, depth, filter, rawMode, targetDisplay,
                             textOnlyMode, norm, actionableOnly, brief, compact, diffFromRev, g),
-                    guard, 10000L);
+                    guard, hardTimeoutMs);
         } catch (Throwable t) {
             JSONObject mapped = mapA11yException(t);
             if (mapped != null) {
@@ -1785,9 +1968,12 @@ public class DroidAccessibilityService extends AccessibilityService {
             List<TreeWalker.CompactNode> rawNodes = new ArrayList<>();
             Set<String> seen = new HashSet<>();
             for (WindowCollector.WindowEntry entry : included) {
+                if (rawNodes.size() >= limit || guard.shouldStopSoft()) {
+                    break;
+                }
                 TreeWalker.walkCompact(entry.root, entry.id, entry.packageName, entry.bounds,
                         rawNodes, limit, depth, seen, raw, !textOnly, guard);
-                if (rawNodes.size() >= limit) {
+                if (rawNodes.size() >= limit || guard.shouldStopSoft()) {
                     break;
                 }
             }
@@ -1869,7 +2055,18 @@ public class DroidAccessibilityService extends AccessibilityService {
             result.put("compact", compact);
             result.put("actionable_count", snapResult.actionableCount);
             result.put("count", producedCount);
-            result.put("truncated", rawNodes.size() >= limit || guard.isTruncated());
+            boolean hitOutputLimit = rawNodes.size() >= limit;
+            boolean isTruncated = hitOutputLimit || guard.isTruncated();
+            result.put("truncated", isTruncated);
+            if (isTruncated) {
+                String reason = guard.truncateReason();
+                if (reason.isEmpty()) {
+                    reason = hitOutputLimit ? "output_limit" : "budget_limit";
+                }
+                result.put("truncate_reason", reason);
+            }
+            result.put("visited_nodes", guard.visitedCount());
+            result.put("time_budget_ms", guard.budgetMs());
             result.put("text_only", textOnly);
             if (diffHit) {
                 result.put("mode", "diff");
@@ -2638,6 +2835,41 @@ public class DroidAccessibilityService extends AccessibilityService {
         return inputText(value, x, y, tapFirst, "", false);
     }
 
+    /** 快速检测指定包名当前是否正在主屏(display 0)前台运行，用于虚拟屏启动冲突拦截。 */
+    public boolean isPackageOnMainDisplay(String pkg) {
+        if (pkg == null) {
+            return false;
+        }
+        String target = pkg.trim();
+        if (target.isEmpty()) {
+            return false;
+        }
+        WindowCollector.Snapshot snapshot = null;
+        try {
+            snapshot = WindowCollector.collect(this, 0, false, "");
+            if (snapshot == null || snapshot.entries == null) {
+                return false;
+            }
+            for (WindowCollector.WindowEntry entry : snapshot.entries) {
+                if (entry == null || entry.displayId != 0) {
+                    continue;
+                }
+                if (entry.type != AccessibilityWindowInfo.TYPE_APPLICATION) {
+                    continue;
+                }
+                if ((entry.active || entry.focused) && target.equals(entry.packageName)) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (snapshot != null) {
+                snapshot.recycle();
+            }
+        }
+        return false;
+    }
+
     public JSONObject inputText(String value, int x, int y, boolean tapFirst,
                                 String packageFilter, boolean raw) throws Exception {
         return inputText(value, x, y, tapFirst, packageFilter, raw, 0);
@@ -2646,7 +2878,7 @@ public class DroidAccessibilityService extends AccessibilityService {
     public JSONObject inputText(String value, int x, int y, boolean tapFirst,
                                 String packageFilter, boolean raw, int display) throws Exception {
         return inputText(value, x, y, tapFirst, packageFilter, raw, display,
-                false, false, true, false);
+                false, false, display == 0, true);
     }
 
     public JSONObject inputText(String value, int x, int y, boolean tapFirst,
@@ -2734,6 +2966,16 @@ public class DroidAccessibilityService extends AccessibilityService {
             return tier1;
         }
 
+        // Tier 1.5（VsCore 硬件 KeyCharacterMap 零干扰快路径，同时支持副屏与主屏终端画布）：
+        // 既不切全局 IME，也不碰系统剪贴板，可直接驱动 PTY 终端/Canvas/WebView。
+        if (!clear && !text.isEmpty() && isAsciiKeyMapText(text)) {
+            JSONObject asciiRes = tryCoreAsciiText(targetDisplay, text, submit);
+            if (asciiRes != null && asciiRes.optBoolean("ok", false)) {
+                WindowCollector.invalidateRequestScope();
+                return asciiRes;
+            }
+        }
+
         // Tier 2: DroidHandImeService（严格按 "switch IME -> tap/focus -> commitText" 顺序）
         if (imeLease) {
             JSONObject tier2 = tryImeInputOrdered(
@@ -2796,15 +3038,43 @@ public class DroidAccessibilityService extends AccessibilityService {
             return tier3;
         }
 
+        // Tier 3.5（非标准 EditText / 终端画布兜底）：VsCore 剪贴板+KEYCODE_PASTE 或焦点节点 ACTION_PASTE
+        if (!clear && !text.isEmpty()) {
+            JSONObject corePaste = tryCoreClipboardPaste(
+                    targetDisplay, text, submit, restoreClipboard);
+            if (corePaste != null && corePaste.optBoolean("ok", false)) {
+                WindowCollector.invalidateRequestScope();
+                return corePaste;
+            }
+            JSONObject focusedPaste = tryFocusedNonEditablePaste(
+                    targetDisplay, text, px, py, filter, rawMode, submit, restoreClipboard);
+            if (focusedPaste != null && "protected_package_blocked".equals(
+                    focusedPaste.optString("error", ""))) {
+                return focusedPaste;
+            }
+            if (focusedPaste != null && focusedPaste.optBoolean("ok", false)) {
+                if (submit && !focusedPaste.optBoolean("submitted", false)) {
+                    boolean fallbackEnter = tryEnterKeyFallback(targetDisplay);
+                    focusedPaste.put("submitted", fallbackEnter);
+                    if (fallbackEnter) {
+                        focusedPaste.put("submit_method", "vscreen_enter_key");
+                    }
+                }
+                WindowCollector.invalidateRequestScope();
+                return focusedPaste;
+            }
+        }
+
         return tier1;
     }
 
-    /** 严格执行 Tier 2 顺序：1. 切换 IME 租约 -> 2. 点击/聚焦输入框 -> 3. commitText。 */
+    /** 严格执行 Tier 2 顺序：1. 切换 IME 租约 -> 2. 点击/聚焦输入框 -> 3. commitText -> 立即释放租约。 */
     private JSONObject tryImeInputOrdered(String text, int px, int py, int display,
                                           String filter, boolean rawMode,
                                           boolean clear, boolean submit) {
+        boolean acquiredLeaseHere = false;
         try {
-            // 1. Switch IME（若尚未切至 DroidHandImeService，向 VsCore 申请 8s 租约）
+            // 1. Switch IME（若尚未切至 DroidHandImeService，向 VsCore 申请租约；完成后在 finally 立即归还）
             if (!DroidHandImeService.isSelectedAsDefault(this)
                     || !DroidHandImeService.isConnected()) {
                 JSONObject lease = DroidHandImeService.ImeLeaseManager.acquireLease(
@@ -2812,6 +3082,7 @@ public class DroidAccessibilityService extends AccessibilityService {
                 if (lease == null || !lease.optBoolean("ok", false)) {
                     return null;
                 }
+                acquiredLeaseHere = true;
                 long waitBindDeadline = SystemClock.elapsedRealtime() + 700L;
                 while (!DroidHandImeService.isConnected()
                         && SystemClock.elapsedRealtime() < waitBindDeadline) {
@@ -2897,10 +3168,169 @@ public class DroidAccessibilityService extends AccessibilityService {
             return committed;
         } catch (Throwable ignored) {
             return null;
+        } finally {
+            if (acquiredLeaseHere) {
+                try {
+                    DroidHandImeService.ImeLeaseManager.releaseLease(this);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private static boolean isAsciiKeyMapText(String value) {
+        if (value == null || value.isEmpty() || value.length() > 500) {
+            return false;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c < 0x20 || c > 0x7E) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private JSONObject tryCoreAsciiText(int displayId, String text, boolean submit) {
+        if (displayId < 0 || !isAsciiKeyMapText(text) || VscreenManager.meta(this) == null) {
+            return null;
+        }
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("action", "text");
+            payload.put("text", text);
+            JSONObject injected = VscreenManager.input(this, displayId, payload);
+            if (injected == null || !injected.optBoolean("ok", false)) {
+                return null;
+            }
+            boolean submitted = false;
+            if (submit) {
+                submitted = tryEnterKeyFallback(displayId);
+            }
+            JSONObject res = Json.ok();
+            res.put("method", displayId > 0 ? "vscreen_key_events" : "core_key_events");
+            res.put("chars", text.length());
+            res.put("display", displayId);
+            if (submit) {
+                res.put("submitted", submitted);
+                if (submitted) {
+                    res.put("submit_method", "core_enter_key");
+                }
+            }
+            return res;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private JSONObject tryCoreClipboardPaste(int targetDisplay, String value,
+                                             boolean submit, boolean restoreClipboard) {
+        if (targetDisplay < 0 || VscreenManager.meta(this) == null) {
+            return null;
+        }
+        try {
+            String backupText = null;
+            boolean backupSensitive = false;
+            boolean hasBackup = false;
+            if (restoreClipboard) {
+                try {
+                    JSONObject prev = VscreenManager.clipboardGet(this);
+                    if (prev != null && prev.optBoolean("ok", false)) {
+                        backupText = prev.optString("text", "");
+                        backupSensitive = prev.optBoolean("sensitive", false);
+                        hasBackup = true;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+
+            final long clipSeq = VSCREEN_CLIPBOARD_SEQ.incrementAndGet();
+            JSONObject clipSet = VscreenManager.clipboardSet(this, value, true);
+            if (clipSet == null || !clipSet.optBoolean("ok", false)) {
+                return null;
+            }
+
+            JSONObject pastePayload = new JSONObject();
+            pastePayload.put("action", "key");
+            pastePayload.put("key", "paste");
+            JSONObject pasted = VscreenManager.input(this, targetDisplay, pastePayload);
+
+            boolean submitted = false;
+            if (pasted != null && pasted.optBoolean("ok", false) && submit) {
+                submitted = tryEnterKeyFallback(targetDisplay);
+            }
+
+            final Context appCtx = getApplicationContext();
+            final boolean shouldRestore = hasBackup;
+            final String prevText = backupText;
+            final boolean prevSens = backupSensitive;
+            mainHandler.postDelayed(() -> {
+                if (VSCREEN_CLIPBOARD_SEQ.get() != clipSeq) {
+                    return;
+                }
+                try {
+                    if (shouldRestore) {
+                        VscreenManager.clipboardSet(appCtx, prevText, prevSens);
+                    } else {
+                        VscreenManager.clipboardSet(appCtx, "", false);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }, ClipboardHelper.DEFAULT_CLEAR_DELAY_MS);
+
+            if (pasted == null || !pasted.optBoolean("ok", false)) {
+                return null;
+            }
+            pasted.put("method", "blind_paste_core");
+            pasted.put("chars", value.length());
+            pasted.put("display", targetDisplay);
+            pasted.put("clipboard_restore_scheduled", true);
+            if (submit) {
+                pasted.put("submitted", submitted);
+                if (submitted) {
+                    pasted.put("submit_method", "core_enter_key");
+                }
+            }
+            return pasted;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private JSONObject tryFocusedNonEditablePaste(int targetDisplay, String value,
+                                                  int px, int py, String filter, boolean rawMode,
+                                                  boolean submit, boolean restoreClipboard) {
+        if (value == null || value.isEmpty() || ClipboardHelper.isTooLarge(value)) {
+            return null;
+        }
+        TraversalGuard guard = TraversalGuard.withTimeout(
+                TraversalGuard.DEFAULT_MAX_DEPTH,
+                TraversalGuard.DEFAULT_MAX_VISITED, 3000L);
+        try {
+            return runA11y(g -> {
+                WindowCollector.Snapshot snapshot =
+                        WindowCollector.collect(this, targetDisplay, rawMode, filter);
+                try {
+                    JSONObject workerSafety = snapshot.checkActionSafety(px, py);
+                    if (workerSafety != null) {
+                        return workerSafety;
+                    }
+                    return inputController.pasteFocusedNonEditableInSnapshot(
+                            this, mainHandler, snapshot, value, px, py,
+                            targetDisplay, submit, restoreClipboard);
+                } finally {
+                    snapshot.recycle();
+                }
+            }, guard, 3500L);
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 
     private boolean tryEnterKeyFallback(int display) {
+        if (VscreenManager.meta(this) == null) {
+            return false;
+        }
         try {
             JSONObject payload = new JSONObject();
             payload.put("action", "key");
@@ -2938,8 +3368,40 @@ public class DroidAccessibilityService extends AccessibilityService {
         }
 
         if (targetDisplay == 0) {
-            // 主屏优先尝试隐形 IME（switch IME -> tap -> commitText），不可用则返回 priv_required 供 CLI 回退。
-            JSONObject imeRes = tryImeInputOrdered(value, px, py, 0, "", false, false, submit);
+            boolean coreOnline = VscreenManager.meta(this) != null;
+            boolean tappedAlready = false;
+
+            // 主屏通道 1：VsCore 在线且文本为 ASCII 时，直接走硬件 KeyCharacterMap（直达 PTY 终端，零剪贴板/零 IME 干扰）
+            if (coreOnline && !value.isEmpty() && isAsciiKeyMapText(value)) {
+                if (tapFirst && px >= 0 && py >= 0) {
+                    JSONObject tapped = tap(px, py, false);
+                    if (!tapped.optBoolean("ok", false)) {
+                        return tapped;
+                    }
+                    tappedAlready = true;
+                    waitForFocus(350L);
+                    JSONObject postSafety = checkActionSafety(0, px, py);
+                    if (postSafety != null) {
+                        return postSafety;
+                    }
+                    JSONObject postPwd = checkPasswordSafety(0, px, py, "", false);
+                    if (postPwd != null) {
+                        return postPwd;
+                    }
+                }
+                JSONObject asciiRes = tryCoreAsciiText(0, value, submit);
+                if (asciiRes != null && asciiRes.optBoolean("ok", false)) {
+                    WindowCollector.invalidateRequestScope();
+                    return asciiRes;
+                }
+            }
+
+            // 主屏通道 2：内置隐形 DroidHandImeService（支持中文与 PTY InputConnection）
+            int imeTapX = (tapFirst && !tappedAlready) ? px : -1;
+            int imeTapY = (tapFirst && !tappedAlready) ? py : -1;
+            JSONObject imeRes = tryImeInputOrdered(
+                    value, imeTapX, imeTapY,
+                    0, "", false, false, submit);
             if (imeRes != null && (imeRes.optBoolean("ok", false)
                     || "protected_package_blocked".equals(imeRes.optString("error"))
                     || "password_field_blocked".equals(imeRes.optString("error"))
@@ -2947,10 +3409,69 @@ public class DroidAccessibilityService extends AccessibilityService {
                 WindowCollector.invalidateRequestScope();
                 return imeRes;
             }
-            return Json.error("priv_required");
+
+            // 主屏通道 3：VsCore 在线时走敏感剪贴板 + KEYCODE_PASTE + 延时还原（适配含中文的终端/自绘视图）
+            if (coreOnline) {
+                if (!tappedAlready && tapFirst && px >= 0 && py >= 0) {
+                    JSONObject tapped = tap(px, py, false);
+                    if (!tapped.optBoolean("ok", false)) {
+                        return tapped;
+                    }
+                    tappedAlready = true;
+                    waitForFocus(350L);
+                    JSONObject postSafety = checkActionSafety(0, px, py);
+                    if (postSafety != null) {
+                        return postSafety;
+                    }
+                    JSONObject postPwd = checkPasswordSafety(0, px, py, "", false);
+                    if (postPwd != null) {
+                        return postPwd;
+                    }
+                }
+                JSONObject corePaste = tryCoreClipboardPaste(0, value, submit, restoreClipboard);
+                if (corePaste != null && corePaste.optBoolean("ok", false)) {
+                    WindowCollector.invalidateRequestScope();
+                    return corePaste;
+                }
+            }
+
+            // 主屏通道 4：纯无障碍焦点节点 ACTION_PASTE 兜底（若终端视图支持系统粘贴动作）
+            if (!value.isEmpty()) {
+                if (!tappedAlready && tapFirst && px >= 0 && py >= 0) {
+                    JSONObject tapped = tap(px, py, false);
+                    if (tapped.optBoolean("ok", false)) {
+                        tappedAlready = true;
+                        waitForFocus(350L);
+                        JSONObject postSafety = checkActionSafety(0, px, py);
+                        if (postSafety != null) {
+                            return postSafety;
+                        }
+                        JSONObject postPwd = checkPasswordSafety(0, px, py, "", false);
+                        if (postPwd != null) {
+                            return postPwd;
+                        }
+                    }
+                }
+                JSONObject focusedPaste = tryFocusedNonEditablePaste(
+                        0, value, px, py, "", false, submit, restoreClipboard);
+                if (focusedPaste != null && (focusedPaste.optBoolean("ok", false)
+                        || "protected_package_blocked".equals(focusedPaste.optString("error")))) {
+                    if (focusedPaste.optBoolean("ok", false)) {
+                        WindowCollector.invalidateRequestScope();
+                    }
+                    return focusedPaste;
+                }
+            }
+
+            JSONObject err = Json.error("priv_required");
+            err.put("display", 0);
+            err.put("vscreen_core_online", coreOnline);
+            err.put("ime_connected", DroidHandImeService.isConnected());
+            err.put("hint", "主屏盲输/终端画布输入需满足其一：① 在系统设置启用并切换为「DroidHand 隐形输入法」；② 先启动虚拟屏核心（dh_manage op='vscreen_create'）启用硬件 KeyEvent 与粘贴通道");
+            return err;
         }
 
-        // 副屏盲输入：tap -> waitForFocus -> 剪贴板备份 -> 写入敏感剪贴板 -> paste -> 延时恢复/清理
+        // 副屏盲输入：tap -> waitForFocus -> ASCII KCM 优先 -> 敏感剪贴板备份/粘贴/恢复
         if (tapFirst && px >= 0 && py >= 0) {
             JSONObject tapPayload = new JSONObject();
             tapPayload.put("action", "tap");
@@ -2974,67 +3495,19 @@ public class DroidAccessibilityService extends AccessibilityService {
             }
         }
 
-        String backupText = null;
-        boolean backupSensitive = false;
-        boolean hasBackup = false;
-        if (restoreClipboard) {
-            try {
-                JSONObject prev = VscreenManager.clipboardGet(this);
-                if (prev != null && prev.optBoolean("ok", false)) {
-                    backupText = prev.optString("text", "");
-                    backupSensitive = prev.optBoolean("sensitive", false);
-                    hasBackup = true;
-                }
-            } catch (Throwable ignored) {
+        // 副屏可打印 ASCII 盲输入优先走 VsCore KeyCharacterMap（完全不碰系统剪贴板）。
+        if (!value.isEmpty() && isAsciiKeyMapText(value)) {
+            JSONObject asciiRes = tryCoreAsciiText(targetDisplay, value, submit);
+            if (asciiRes != null && asciiRes.optBoolean("ok", false)) {
+                WindowCollector.invalidateRequestScope();
+                return asciiRes;
             }
         }
 
-        final long clipSeq = VSCREEN_CLIPBOARD_SEQ.incrementAndGet();
-        JSONObject clipSet = VscreenManager.clipboardSet(this, value, true);
-        if (clipSet == null || !clipSet.optBoolean("ok", false)) {
-            return clipSet != null ? clipSet : Json.error("clipboard_write_failed");
-        }
-
-        JSONObject pastePayload = new JSONObject();
-        pastePayload.put("action", "key");
-        pastePayload.put("key", "paste");
-        JSONObject pasted = VscreenManager.input(this, targetDisplay, pastePayload);
-
-        boolean submitted = false;
-        if (pasted != null && pasted.optBoolean("ok", false) && submit) {
-            submitted = tryEnterKeyFallback(targetDisplay);
-        }
-
-        final Context appCtx = getApplicationContext();
-        final boolean shouldRestore = hasBackup;
-        final String prevText = backupText;
-        final boolean prevSens = backupSensitive;
-        mainHandler.postDelayed(() -> {
-            if (VSCREEN_CLIPBOARD_SEQ.get() != clipSeq) {
-                return;
-            }
-            try {
-                if (shouldRestore) {
-                    VscreenManager.clipboardSet(appCtx, prevText, prevSens);
-                } else {
-                    VscreenManager.clipboardSet(appCtx, "", false);
-                }
-            } catch (Throwable ignored) {
-            }
-        }, ClipboardHelper.DEFAULT_CLEAR_DELAY_MS);
-
+        JSONObject corePaste = tryCoreClipboardPaste(
+                targetDisplay, value, submit, restoreClipboard);
         WindowCollector.invalidateRequestScope();
-        if (pasted == null) {
-            return Json.error("core_unreachable");
-        }
-        pasted.put("method", "blind_paste_core");
-        pasted.put("chars", value.length());
-        pasted.put("display", targetDisplay);
-        pasted.put("clipboard_restore_scheduled", true);
-        if (submit) {
-            pasted.put("submitted", submitted);
-        }
-        return pasted;
+        return corePaste != null ? corePaste : Json.error("core_unreachable");
     }
 
     // ------------------------------------------------------------------
@@ -3316,56 +3789,140 @@ public class DroidAccessibilityService extends AccessibilityService {
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                 | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
 
+        ComponentName targetComponent = chosen.component != null
+                ? chosen.component : intent.getComponent();
         String preLaunchPkg = currentForegroundPackage();
+        Bundle launchOpts = buildLaunchOptionsBundle();
+        JSONArray attempted = new JSONArray();
+        String launchMethod = "start_activity";
+        boolean launched = false;
+        Throwable lastLaunchError = null;
+
+        // Tier 1: AccessibilityService.startActivity（附带 Android 14+ BAL opt-in ActivityOptions）
+        attempted.put("start_activity");
         try {
-            startActivity(intent);
+            if (launchOpts != null) {
+                startActivity(intent, launchOpts);
+            } else {
+                startActivity(intent);
+            }
+            int state = waitForLaunchTransition(
+                    km, preLaunchPkg, chosen.packageName, 550L);
+            if (state < 0) {
+                return buildKeyguardLockedError(chosen);
+            }
+            launched = (state > 0);
         } catch (ActivityNotFoundException e) {
             JSONObject error = Json.error("app_not_launchable");
             error.put("package", chosen.packageName);
             error.put("label", chosen.label);
             error.put("detail", String.valueOf(e.getMessage()));
             return error;
-        } catch (SecurityException e) {
-            JSONObject error = Json.error("launch_security_exception");
-            error.put("package", chosen.packageName);
-            error.put("label", chosen.label);
-            error.put("detail", String.valueOf(e.getMessage()));
-            return error;
         } catch (Throwable t) {
-            JSONObject error = Json.error("launch_failed");
-            error.put("package", chosen.packageName);
-            error.put("label", chosen.label);
-            error.put("detail", t.getClass().getSimpleName() + ": " + t.getMessage());
-            return error;
+            lastLaunchError = t;
         }
 
-        if (!preLaunchPkg.isEmpty() && !preLaunchPkg.equals(chosen.packageName)) {
-            long deadline = SystemClock.elapsedRealtime() + LAUNCH_VERIFY_POLL_MS;
-            String currentPkg = preLaunchPkg;
-            while (SystemClock.elapsedRealtime() < deadline) {
-                try {
-                    Thread.sleep(100L);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    break;
+        // Tier 2: LauncherApps.startMainActivity（部分 HyperOS/Android 15–17 机型走 LauncherApps 通道更稳）
+        if (!launched && targetComponent != null) {
+            attempted.put("launcher_apps");
+            try {
+                LauncherApps launcherApps =
+                        (LauncherApps) getSystemService(Context.LAUNCHER_APPS_SERVICE);
+                if (launcherApps != null) {
+                    launcherApps.startMainActivity(
+                            targetComponent, Process.myUserHandle(), null, launchOpts);
+                    int state = waitForLaunchTransition(
+                            km, preLaunchPkg, chosen.packageName, 500L);
+                    if (state < 0) {
+                        return buildKeyguardLockedError(chosen);
+                    }
+                    if (state > 0) {
+                        launched = true;
+                        launchMethod = "launcher_apps";
+                    }
                 }
-                if (km != null && km.isKeyguardLocked()) {
-                    JSONObject error = Json.error("keyguard_locked");
-                    error.put("package", chosen.packageName);
-                    error.put("label", chosen.label);
-                    return error;
-                }
-                currentPkg = currentForegroundPackage();
-                if (!currentPkg.equals(preLaunchPkg) || chosen.packageName.equals(currentPkg)) {
-                    break;
-                }
+            } catch (Throwable t) {
+                lastLaunchError = t;
             }
-            if (!currentPkg.isEmpty() && currentPkg.equals(preLaunchPkg)) {
+        }
+
+        // Tier 3: PendingIntent + ActivityOptions BAL opt-in
+        if (!launched) {
+            attempted.put("pending_intent");
+            try {
+                int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
+                PendingIntent pi = PendingIntent.getActivity(
+                        this, chosen.packageName.hashCode() & 0x7fffffff, intent, piFlags,
+                        launchOpts);
+                if (pi != null) {
+                    pi.send(this, 0, null, null, null, null, launchOpts);
+                    int state = waitForLaunchTransition(
+                            km, preLaunchPkg, chosen.packageName, 500L);
+                    if (state < 0) {
+                        return buildKeyguardLockedError(chosen);
+                    }
+                    if (state > 0) {
+                        launched = true;
+                        launchMethod = "pending_intent";
+                    }
+                }
+            } catch (Throwable t) {
+                lastLaunchError = t;
+            }
+        }
+
+        // Tier 4: 若 VsCore（Shell uid 2000）已在线，借其合法的后台拉起权限切主屏应用
+        boolean coreOnline = VscreenManager.meta(this) != null;
+        if (!launched && coreOnline) {
+            attempted.put("vscreen_core_shell");
+            try {
+                JSONObject spec = new JSONObject();
+                spec.put("display_id", 0);
+                spec.put("allow_display_zero", true);
+                spec.put("package", chosen.packageName);
+                spec.put("action", Intent.ACTION_MAIN);
+                if (targetComponent != null) {
+                    spec.put("component", targetComponent.flattenToShortString());
+                }
+                JSONObject coreRes = VscreenManager.startActivity(this, spec);
+                if (coreRes != null && coreRes.optBoolean("ok", false)) {
+                    int state = waitForLaunchTransition(
+                            km, preLaunchPkg, chosen.packageName, LAUNCH_VERIFY_POLL_MS);
+                    if (state < 0) {
+                        return buildKeyguardLockedError(chosen);
+                    }
+                    if (state > 0) {
+                        launched = true;
+                        launchMethod = "vscreen_core_shell";
+                    }
+                }
+            } catch (Throwable t) {
+                lastLaunchError = t;
+            }
+        }
+
+        if (!launched) {
+            String currentPkg = currentForegroundPackage();
+            boolean switched = chosen.packageName.equals(currentPkg)
+                    || (!preLaunchPkg.isEmpty() && !currentPkg.isEmpty()
+                            && !currentPkg.equals(preLaunchPkg))
+                    || (lastLaunchError == null && currentPkg.isEmpty());
+            if (switched) {
+                launched = true;
+            } else {
                 JSONObject error = Json.error("launch_blocked_by_bal_or_keyguard");
                 error.put("package", chosen.packageName);
                 error.put("label", chosen.label);
                 error.put("foreground_package", currentPkg);
-                error.put("hint", "应用启动可能被系统后台弹出界面（BAL）或锁屏拦截，请在系统设置中允许 DroidHand 后台弹出界面");
+                error.put("attempted_methods", attempted);
+                error.put("vscreen_core_online", coreOnline);
+                if (lastLaunchError != null) {
+                    error.put("detail", lastLaunchError.getClass().getSimpleName()
+                            + ": " + lastLaunchError.getMessage());
+                }
+                error.put("hint", coreOnline
+                        ? "应用启动被系统后台弹出界面（BAL）或锁屏拦截；请在系统设置「应用权限 → DroidHand」开启「后台弹出界面」"
+                        : "应用启动被 Android 17 / HyperOS 后台弹出界面（BAL）拦截（已尝试 startActivity/LauncherApps/PendingIntent，且 VsCore 未启动）；请在系统设置允许 DroidHand「后台弹出界面」，或先启动后台虚拟屏核心（dh_manage op='vscreen_create'）走 Shell 通道拉起");
                 return error;
             }
         }
@@ -3374,22 +3931,147 @@ public class DroidAccessibilityService extends AccessibilityService {
         JSONObject result = Json.ok();
         result.put("package", chosen.packageName);
         result.put("label", chosen.label);
+        result.put("method", launchMethod);
         return result;
     }
 
+    private static JSONObject buildKeyguardLockedError(AppIndex.Entry chosen) throws JSONException {
+        JSONObject error = Json.error("keyguard_locked");
+        error.put("package", chosen.packageName);
+        error.put("label", chosen.label);
+        error.put("hint", "设备处于锁屏状态，请先解锁后再启动应用");
+        return error;
+    }
+
+    private static Bundle buildLaunchOptionsBundle() {
+        try {
+            ActivityOptions opts = ActivityOptions.makeBasic();
+            if (Build.VERSION.SDK_INT >= 34) {
+                int allowMode = 1; // MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                try {
+                    allowMode = ActivityOptions.class
+                            .getField("MODE_BACKGROUND_ACTIVITY_START_ALLOW_ALWAYS")
+                            .getInt(null);
+                } catch (Throwable ignored) {
+                    try {
+                        allowMode = ActivityOptions.class
+                                .getField("MODE_BACKGROUND_ACTIVITY_START_ALLOWED")
+                                .getInt(null);
+                    } catch (Throwable ignored2) {
+                    }
+                }
+                try {
+                    Method m = ActivityOptions.class.getMethod(
+                            "setPendingIntentBackgroundActivityStartMode", int.class);
+                    m.invoke(opts, allowMode);
+                } catch (Throwable ignored) {
+                }
+                try {
+                    Method m2 = ActivityOptions.class.getMethod(
+                            "setPendingIntentCreatorBackgroundActivityStartMode", int.class);
+                    m2.invoke(opts, allowMode);
+                } catch (Throwable ignored) {
+                }
+            }
+            return opts.toBundle();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * 轮询验证主屏前台包名切换：
+     * 返回 1 表示已切离原应用或已进入目标应用；返回 -1 表示遇到锁屏；返回 0 表示超时未切走。
+     */
+    private int waitForLaunchTransition(KeyguardManager km, String preLaunchPkg,
+                                        String targetPkg, long timeoutMs) {
+        if (preLaunchPkg == null || preLaunchPkg.isEmpty() || preLaunchPkg.equals(targetPkg)) {
+            return 1;
+        }
+        long deadline = SystemClock.elapsedRealtime() + Math.max(150L, timeoutMs);
+        while (SystemClock.elapsedRealtime() < deadline) {
+            try {
+                Thread.sleep(90L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+            if (km != null && km.isKeyguardLocked()) {
+                return -1;
+            }
+            String currentPkg = currentForegroundPackage();
+            if (!currentPkg.isEmpty()
+                    && (!currentPkg.equals(preLaunchPkg) || targetPkg.equals(currentPkg))) {
+                return 1;
+            }
+        }
+        String finalPkg = currentForegroundPackage();
+        if (finalPkg.isEmpty() || !finalPkg.equals(preLaunchPkg) || targetPkg.equals(finalPkg)) {
+            return 1;
+        }
+        return 0;
+    }
+
     private String currentForegroundPackage() {
+        String rootPkg = "";
         AccessibilityNodeInfo root = null;
         try {
             root = getRootInActiveWindow();
             if (root != null) {
-                String pkg = WindowCollector.str(root.getPackageName()).trim();
-                if (!pkg.isEmpty()) {
-                    return pkg;
-                }
+                rootPkg = WindowCollector.str(root.getPackageName()).trim();
             }
         } catch (Throwable ignored) {
         } finally {
             WindowCollector.safeRecycle(root);
+        }
+        if (!rootPkg.isEmpty() && !"com.android.systemui".equals(rootPkg)) {
+            return rootPkg;
+        }
+        // HyperOS/平板上 getRootInActiveWindow 偶发落到 systemui 或为空，补充查主屏顶层应用窗口
+        List<AccessibilityWindowInfo> windows = null;
+        try {
+            windows = getWindows();
+        } catch (Throwable ignored) {
+        }
+        if (windows != null && !windows.isEmpty()) {
+            String bestPkg = "";
+            int bestLayer = Integer.MIN_VALUE;
+            for (AccessibilityWindowInfo win : windows) {
+                if (win == null) {
+                    continue;
+                }
+                AccessibilityNodeInfo winRoot = null;
+                try {
+                    int winDisplay = 0;
+                    try {
+                        winDisplay = win.getDisplayId();
+                    } catch (Throwable ignored) {
+                    }
+                    if (winDisplay != 0 || win.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) {
+                        continue;
+                    }
+                    int layer = win.getLayer();
+                    if (layer < bestLayer) {
+                        continue;
+                    }
+                    winRoot = WindowCollector.getRootCompat(win);
+                    String pkg = winRoot != null ? WindowCollector.str(winRoot.getPackageName()).trim() : "";
+                    if (!pkg.isEmpty() && !"com.android.systemui".equals(pkg)) {
+                        bestLayer = layer;
+                        bestPkg = pkg;
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    WindowCollector.safeRecycle(winRoot);
+                    WindowCollector.safeRecycle(win);
+                }
+            }
+            if (!bestPkg.isEmpty()) {
+                return bestPkg;
+            }
+        }
+        if (!rootPkg.isEmpty()) {
+            return rootPkg;
         }
         return lastEventPackage == null ? "" : lastEventPackage;
     }

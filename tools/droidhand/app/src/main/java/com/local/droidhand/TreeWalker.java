@@ -279,6 +279,9 @@ final class TreeWalker {
             for (int i = 0; i < children && out.size() < limit; i++) {
                 if (guard != null) {
                     guard.throwIfCancelled();
+                    if (guard.shouldStopSoft()) {
+                        break;
+                    }
                 }
                 AccessibilityNodeInfo child = null;
                 try {

@@ -1,6 +1,7 @@
 package com.local.droidhand;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipDescription;
 import android.content.ClipboardManager;
@@ -24,7 +25,12 @@ import android.widget.Toast;
 
 import org.json.JSONObject;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 /** 极简原生主界面：服务开关、状态、Token、一键自测。 */
 public class MainActivity extends Activity {
@@ -47,15 +53,23 @@ public class MainActivity extends Activity {
     private TextView tvOutput;
     private TextView tvVscreenStatus;
     private TextView tvVscreenDetail;
+    private TextView tvVscreenWarning;
+    private TextView tvPolicySummary;
     private TextView tvKillSwitchStatus;
     private TextView tvImeStatus;
     private TextView tvNotifStatus;
+    private Button btnVscreenPreview;
     private Button btnVscreenDestroy;
     private Button btnToggleKillSwitch;
     private Button btnToggleToken;
     private Switch swServer;
+    private Switch swVscreenAllowlist;
+    private Switch swAutoRelaunch;
+    private Switch swLeaseRequired;
     private boolean updatingSwitch;
+    private boolean updatingPolicySwitches;
     private boolean tokenVisible;
+    private int activeVscreenDisplayId;
     private volatile boolean vscreenRefreshing;
     private long lastVscreenPoll;
 
@@ -84,18 +98,26 @@ public class MainActivity extends Activity {
         tvOutput = findViewById(R.id.tv_output);
         tvVscreenStatus = findViewById(R.id.tv_vscreen_status);
         tvVscreenDetail = findViewById(R.id.tv_vscreen_detail);
+        tvVscreenWarning = findViewById(R.id.tv_vscreen_warning);
+        tvPolicySummary = findViewById(R.id.tv_policy_summary);
         tvKillSwitchStatus = findViewById(R.id.tv_kill_switch_status);
         tvImeStatus = findViewById(R.id.tv_ime_status);
         tvNotifStatus = findViewById(R.id.tv_notif_status);
+        btnVscreenPreview = findViewById(R.id.btn_vscreen_preview);
         btnVscreenDestroy = findViewById(R.id.btn_vscreen_destroy);
         btnToggleKillSwitch = findViewById(R.id.btn_toggle_kill_switch);
         btnToggleToken = findViewById(R.id.btn_toggle_token);
         swServer = findViewById(R.id.sw_server);
+        swVscreenAllowlist = findViewById(R.id.sw_vscreen_allowlist);
+        swAutoRelaunch = findViewById(R.id.sw_auto_relaunch);
+        swLeaseRequired = findViewById(R.id.sw_lease_required);
 
         Button btnOpenA11y = findViewById(R.id.btn_open_a11y);
         Button btnSelfTest = findViewById(R.id.btn_selftest);
         Button btnCopyToken = findViewById(R.id.btn_copy_token);
         Button btnResetToken = findViewById(R.id.btn_reset_token);
+        Button btnManageAllowlist = findViewById(R.id.btn_manage_allowlist);
+        Button btnManageBlocklist = findViewById(R.id.btn_manage_blocklist);
         Button btnOpenIme = findViewById(R.id.btn_open_ime);
         Button btnOpenNotifListener = findViewById(R.id.btn_open_notif_listener);
 
@@ -104,7 +126,10 @@ public class MainActivity extends Activity {
         btnToggleToken.setOnClickListener(v -> toggleTokenVisibility());
         btnCopyToken.setOnClickListener(v -> copyToken());
         btnResetToken.setOnClickListener(v -> resetToken());
+        btnVscreenPreview.setOnClickListener(v -> openVscreenPreview());
         btnVscreenDestroy.setOnClickListener(v -> destroyVscreen());
+        btnManageAllowlist.setOnClickListener(v -> openPackagePickerDialog(true));
+        btnManageBlocklist.setOnClickListener(v -> openPackagePickerDialog(false));
         btnToggleKillSwitch.setOnClickListener(v -> toggleKillSwitch());
         btnOpenIme.setOnClickListener(v -> openImeSettings());
         btnOpenNotifListener.setOnClickListener(v -> openNotificationListenerSettings());
@@ -118,6 +143,48 @@ public class MainActivity extends Activity {
             } else {
                 stopBridge();
             }
+        });
+
+        swVscreenAllowlist.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (updatingPolicySwitches) {
+                return;
+            }
+            ProtectedPackages.setVscreenAllowlistMode(this, isChecked);
+            VscreenManager.syncPolicyAsync(this);
+            refreshPolicyCard();
+            if (isChecked && ProtectedPackages.getVscreenAllowlist(this).isEmpty()) {
+                Toast.makeText(this,
+                        "已开启仅白名单模式，请点击「虚拟屏白名单」勾选允许进入虚拟屏的 App",
+                        Toast.LENGTH_LONG).show();
+            } else {
+                Toast.makeText(this,
+                        isChecked ? "已开启虚拟屏仅白名单模式" : "已关闭虚拟屏仅白名单模式",
+                        Toast.LENGTH_SHORT).show();
+            }
+        });
+
+        swAutoRelaunch.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (updatingPolicySwitches) {
+                return;
+            }
+            SafetyPolicy.setAutoApproveRelaunch(this, isChecked);
+            refreshPolicyCard();
+            Toast.makeText(this,
+                    isChecked ? "允许 AI 在主屏冲突时自动重启迁入虚拟屏"
+                            : "已关闭自动重启：主屏已开的应用将优先拦截询问",
+                    Toast.LENGTH_SHORT).show();
+        });
+
+        swLeaseRequired.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (updatingPolicySwitches) {
+                return;
+            }
+            SafetyPolicy.setControlLeaseRequired(this, isChecked);
+            refreshPolicyCard();
+            Toast.makeText(this,
+                    isChecked ? "已开启严格控制租约：AI 写入前须先申请租约"
+                            : "已关闭严格控制租约模式",
+                    Toast.LENGTH_SHORT).show();
         });
 
         requestNotificationPermission();
@@ -198,7 +265,165 @@ public class MainActivity extends Activity {
             updatingSwitch = false;
         }
         refreshSafetyAndExtensions();
+        refreshPolicyCard();
         refreshVscreenStatus();
+    }
+
+    private void refreshPolicyCard() {
+        boolean allowMode = ProtectedPackages.isVscreenAllowlistMode(this);
+        boolean autoRelaunch = SafetyPolicy.isAutoApproveRelaunch(this);
+        boolean leaseRequired = SafetyPolicy.isControlLeaseRequired(this);
+        updatingPolicySwitches = true;
+        if (swVscreenAllowlist.isChecked() != allowMode) {
+            swVscreenAllowlist.setChecked(allowMode);
+        }
+        if (swAutoRelaunch.isChecked() != autoRelaunch) {
+            swAutoRelaunch.setChecked(autoRelaunch);
+        }
+        if (swLeaseRequired.isChecked() != leaseRequired) {
+            swLeaseRequired.setChecked(leaseRequired);
+        }
+        updatingPolicySwitches = false;
+
+        int allowCount = ProtectedPackages.getVscreenAllowlist(this).size();
+        int blockCount = ProtectedPackages.getExtraBlockedPackages(this).size();
+        JSONObject lease = SafetyPolicy.leaseStatusJson(this);
+        boolean leaseActive = lease != null && lease.optBoolean("active", false);
+        long leaseRemSec = lease != null ? (lease.optLong("remaining_ms", 0L) + 999L) / 1000L : 0L;
+        String leaseText = leaseActive
+                ? ("租约活跃（剩 " + leaseRemSec + "s）")
+                : (leaseRequired ? "未签发租约（写入拦截中）" : "无活跃租约");
+        String summary = "白名单：" + allowCount + " 个"
+                + (allowMode ? "（已生效）" : "（未开启）")
+                + " · 自定义黑名单：" + blockCount + " 个\n"
+                + "控制租约：" + leaseText;
+        if (!summary.equals(tvPolicySummary.getText().toString())) {
+            tvPolicySummary.setText(summary);
+        }
+    }
+
+    private void openVscreenPreview() {
+        Intent intent = new Intent(this, VscreenPreviewActivity.class);
+        if (activeVscreenDisplayId > 0) {
+            intent.putExtra(VscreenPreviewActivity.EXTRA_DISPLAY_ID, activeVscreenDisplayId);
+        }
+        try {
+            startActivity(intent);
+        } catch (Throwable t) {
+            Toast.makeText(this, "无法打开预览：" + t.getMessage(), Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void openPackagePickerDialog(final boolean isAllowlist) {
+        final Context app = getApplicationContext();
+        final String selfPkg = getPackageName();
+        Toast.makeText(this, "正在读取应用列表…", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            List<AppIndex.Entry> all = AppIndex.getCached(app);
+            final Set<String> currentSet = new HashSet<>(isAllowlist
+                    ? ProtectedPackages.getVscreenAllowlist(app)
+                    : ProtectedPackages.getExtraBlockedPackages(app));
+            List<AppIndex.Entry> candidates = new ArrayList<>();
+            Set<String> seen = new HashSet<>();
+            for (AppIndex.Entry entry : all) {
+                if (entry == null || entry.packageName == null || entry.packageName.isEmpty()) {
+                    continue;
+                }
+                String pkg = entry.packageName.toLowerCase(Locale.ROOT);
+                if (pkg.equals(selfPkg)
+                        || ProtectedPackages.isProtectedPackage(pkg)
+                        || ProtectedPackages.isHostPackage(pkg)
+                        || ProtectedPackages.isSystemBlockedPackage(pkg)) {
+                    continue;
+                }
+                if (!entry.launchable && !currentSet.contains(pkg)) {
+                    continue;
+                }
+                if (seen.add(pkg)) {
+                    candidates.add(entry);
+                }
+            }
+            for (String existing : currentSet) {
+                if (!seen.contains(existing)) {
+                    candidates.add(new AppIndex.Entry(existing, existing, false, false, null));
+                }
+            }
+            Collections.sort(candidates, (a, b) -> {
+                boolean aChecked = currentSet.contains(a.packageName.toLowerCase(Locale.ROOT));
+                boolean bChecked = currentSet.contains(b.packageName.toLowerCase(Locale.ROOT));
+                if (aChecked != bChecked) {
+                    return aChecked ? -1 : 1;
+                }
+                String al = a.label == null ? a.packageName : a.label;
+                String bl = b.label == null ? b.packageName : b.label;
+                int cmp = al.compareToIgnoreCase(bl);
+                return cmp != 0 ? cmp : a.packageName.compareToIgnoreCase(b.packageName);
+            });
+
+            final String[] pkgs = new String[candidates.size()];
+            final CharSequence[] labels = new CharSequence[candidates.size()];
+            final boolean[] checked = new boolean[candidates.size()];
+            for (int i = 0; i < candidates.size(); i++) {
+                AppIndex.Entry e = candidates.get(i);
+                String pkg = e.packageName.toLowerCase(Locale.ROOT);
+                pkgs[i] = pkg;
+                labels[i] = (e.label == null || e.label.equals(e.packageName))
+                        ? e.packageName
+                        : (e.label + " (" + e.packageName + ")");
+                checked[i] = currentSet.contains(pkg);
+            }
+
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) {
+                    return;
+                }
+                if (pkgs.length == 0) {
+                    Toast.makeText(this, "未读取到可配置的应用", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                String title = isAllowlist
+                        ? "虚拟屏白名单（勾选允许进入虚拟屏）"
+                        : "自定义黑名单（勾选禁止 AI 读写与启动）";
+                new AlertDialog.Builder(this)
+                        .setTitle(title)
+                        .setMultiChoiceItems(labels, checked,
+                                (dialog, which, isChecked) -> checked[which] = isChecked)
+                        .setPositiveButton("保存", (dialog, which) -> {
+                            List<String> selected = new ArrayList<>();
+                            for (int i = 0; i < pkgs.length; i++) {
+                                if (checked[i]) {
+                                    selected.add(pkgs[i]);
+                                }
+                            }
+                            if (isAllowlist) {
+                                ProtectedPackages.setVscreenAllowlist(app, selected);
+                            } else {
+                                ProtectedPackages.setExtraBlockedPackages(app, selected);
+                            }
+                            VscreenManager.syncPolicyAsync(app);
+                            refreshPolicyCard();
+                            Toast.makeText(this,
+                                    (isAllowlist ? "已保存虚拟屏白名单（" : "已保存自定义黑名单（")
+                                            + selected.size() + " 个应用）",
+                                    Toast.LENGTH_SHORT).show();
+                        })
+                        .setNeutralButton("清空", (dialog, which) -> {
+                            List<String> empty = Collections.emptyList();
+                            if (isAllowlist) {
+                                ProtectedPackages.setVscreenAllowlist(app, empty);
+                            } else {
+                                ProtectedPackages.setExtraBlockedPackages(app, empty);
+                            }
+                            VscreenManager.syncPolicyAsync(app);
+                            refreshPolicyCard();
+                            Toast.makeText(this,
+                                    isAllowlist ? "已清空虚拟屏白名单" : "已清空自定义黑名单",
+                                    Toast.LENGTH_SHORT).show();
+                        })
+                        .setNegativeButton("取消", null)
+                        .show();
+            });
+        }, "droidhand-app-picker").start();
     }
 
     private void refreshSafetyAndExtensions() {
@@ -329,8 +554,11 @@ public class MainActivity extends Activity {
 
     private void applyVscreenStatus(JSONObject status) {
         if (status == null) {
+            activeVscreenDisplayId = 0;
             setStatus(tvVscreenStatus, "查询失败", R.color.warn);
             tvVscreenDetail.setText("无法读取虚拟屏状态");
+            tvVscreenWarning.setVisibility(View.GONE);
+            btnVscreenPreview.setEnabled(false);
             btnVscreenDestroy.setEnabled(false);
             return;
         }
@@ -338,6 +566,7 @@ public class MainActivity extends Activity {
         boolean registered = status.optBoolean("registered", false);
         if (active) {
             int displayId = status.optInt("display_id", 0);
+            activeVscreenDisplayId = displayId;
             int width = status.optInt("width", 0);
             int height = status.optInt("height", 0);
             int density = status.optInt("density", 0);
@@ -364,16 +593,39 @@ public class MainActivity extends Activity {
                 detail.append(" · 闲置剩 ").append(idleRemaining).append("s");
             }
             tvVscreenDetail.setText(detail.toString());
+
+            boolean degraded = status.optBoolean("degraded_fallback", false)
+                    || !status.optBoolean("own_focus", true)
+                    || !status.optBoolean("trusted_display", true);
+            if (degraded) {
+                String reason = status.optString("degraded_reason", "");
+                String warnText = "警告：虚拟屏处于降级模式（缺少 TRUSTED/OWN_FOCUS"
+                        + (reason.isEmpty() ? "" : "：" + reason)
+                        + "），清理时将自动跳过 HOME 以防误切主屏。";
+                if (!warnText.equals(tvVscreenWarning.getText().toString())) {
+                    tvVscreenWarning.setText(warnText);
+                }
+                tvVscreenWarning.setVisibility(View.VISIBLE);
+            } else {
+                tvVscreenWarning.setVisibility(View.GONE);
+            }
+            btnVscreenPreview.setEnabled(displayId > 0);
             btnVscreenDestroy.setEnabled(true);
         } else if (registered) {
+            activeVscreenDisplayId = 0;
             setStatus(tvVscreenStatus, "核心离线", R.color.warn);
             tvVscreenDetail.setText(
                     "注册残留；点“销毁虚拟屏”清除，或运行 ./droidhand.py vscreen create 重建");
+            tvVscreenWarning.setVisibility(View.GONE);
+            btnVscreenPreview.setEnabled(false);
             btnVscreenDestroy.setEnabled(true);
         } else {
+            activeVscreenDisplayId = 0;
             setStatus(tvVscreenStatus, "未启动", R.color.muted);
             tvVscreenDetail.setText(
                     "在终端运行 ./droidhand.py vscreen create；副屏不会抢占主屏");
+            tvVscreenWarning.setVisibility(View.GONE);
+            btnVscreenPreview.setEnabled(false);
             btnVscreenDestroy.setEnabled(false);
         }
     }

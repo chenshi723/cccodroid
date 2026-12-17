@@ -338,7 +338,11 @@ final class WindowCollector {
                         protectedPkg = pkg;
                     }
                     if (ProtectedPackages.isHostPackage(pkg)) {
-                        if (active || focused || coversHalfScreen(bounds, screenW, screenH)) {
+                        boolean significantHostApp =
+                                type == AccessibilityWindowInfo.TYPE_APPLICATION
+                                        && coversSignificantScreen(bounds, screenW, screenH);
+                        if (active || focused || significantHostApp
+                                || coversHalfScreen(bounds, screenW, screenH)) {
                             hostActiveOrFocused = true;
                         }
                         if (bounds.width() > 0 && bounds.height() > 0) {
@@ -534,6 +538,20 @@ final class WindowCollector {
         long area = (long) Math.max(0, clipped.width()) * (long) Math.max(0, clipped.height());
         long screenArea = (long) screenW * (long) screenH;
         return screenArea > 0L && area * 2L >= screenArea;
+    }
+
+    /** 小窗/分屏场景保护：宿主应用窗口面积占比 >= 8% 即视为可见并拦截截屏与操控。 */
+    private static boolean coversSignificantScreen(Rect bounds, int screenW, int screenH) {
+        if (bounds == null || screenW <= 0 || screenH <= 0) {
+            return false;
+        }
+        Rect clipped = new Rect(bounds);
+        if (!clipped.intersect(0, 0, screenW, screenH)) {
+            return false;
+        }
+        long area = (long) Math.max(0, clipped.width()) * (long) Math.max(0, clipped.height());
+        long screenArea = (long) screenW * (long) screenH;
+        return screenArea > 0L && area * 12L >= screenArea;
     }
 
     private static boolean coversFullScreen(Rect bounds, int screenW, int screenH) {

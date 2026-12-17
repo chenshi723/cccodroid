@@ -10,8 +10,8 @@ android {
         applicationId 'com.local.droidhand'
         minSdk 30
         targetSdk 34
-        versionCode 8
-        versionName '1.2.2'
+        versionCode 10
+        versionName '1.3.2'
     }
 
     buildTypes {

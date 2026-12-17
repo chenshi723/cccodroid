@@ -402,10 +402,12 @@ final class SnapshotCache {
         final long expectedRev;
         final String expectedSig;
         final String actualSig;
+        final String snapshotPackage;
         final SnapshotEntry entry;
 
         private ResolvedRef(boolean ok, String error, String ref, long rev, long expectedRev,
-                            String expectedSig, String actualSig, SnapshotEntry entry) {
+                            String expectedSig, String actualSig, String snapshotPackage,
+                            SnapshotEntry entry) {
             this.ok = ok;
             this.error = error == null ? "" : error;
             this.ref = ref == null ? "" : ref;
@@ -413,21 +415,30 @@ final class SnapshotCache {
             this.expectedRev = expectedRev;
             this.expectedSig = expectedSig == null ? "" : expectedSig;
             this.actualSig = actualSig == null ? "" : actualSig;
+            this.snapshotPackage = snapshotPackage == null ? "" : snapshotPackage;
             this.entry = entry;
         }
 
-        static ResolvedRef ok(SnapshotEntry entry, long rev) {
-            return new ResolvedRef(true, "", entry.ref, rev, rev, entry.sig, entry.sig, entry);
+        static ResolvedRef ok(SnapshotEntry entry, long rev, String snapshotPackage) {
+            return new ResolvedRef(true, "", entry.ref, rev, rev, entry.sig, entry.sig,
+                    snapshotPackage, entry);
         }
 
         static ResolvedRef stale(String ref, long expectedRev, long actualRev,
                                  String expectedSig, String actualSig, SnapshotEntry entry) {
             return new ResolvedRef(false, "stale_element_ref", ref, actualRev, expectedRev,
-                    expectedSig, actualSig, entry);
+                    expectedSig, actualSig, "", entry);
         }
 
         static ResolvedRef error(String error, String ref, long rev, String expectedSig) {
-            return new ResolvedRef(false, error, ref, rev, 0L, expectedSig, "", null);
+            return new ResolvedRef(false, error, ref, rev, 0L, expectedSig, "", "", null);
+        }
+
+        String targetPackage() {
+            if (entry != null && entry.pkg != null && !entry.pkg.isEmpty()) {
+                return entry.pkg;
+            }
+            return snapshotPackage;
         }
 
         JSONObject toErrorJson() throws JSONException {
@@ -491,6 +502,95 @@ final class SnapshotCache {
         synchronized (state) {
             return state.current;
         }
+    }
+
+    static String packageForRev(int displayId, long rev) {
+        if (rev <= 0L) {
+            return "";
+        }
+        DisplayState state = DISPLAYS.get(Math.max(0, displayId));
+        if (state == null) {
+            return "";
+        }
+        synchronized (state) {
+            if (state.current != null && state.current.rev == rev) {
+                return state.current.packageName;
+            }
+            DisplaySnapshot base = state.history.get(rev);
+            return base != null ? base.packageName : "";
+        }
+    }
+
+    /**
+     * 为 scroll 快捷动作选择最佳滚动容器：
+     * - 指定了 ref 且其裁剪跨度足够（>= 160px）时直接使用该节点外框；
+     * - 指定了较小子项 ref 时，自动向上找包含其中心点的最小可见 scrollable 容器；
+     * - 未指定 ref 时，选取当前快照中可视面积最大的 scrollable 容器（若无则返回 null 退回全屏）。
+     */
+    static SnapshotEntry findScrollContainer(int displayId, SnapshotEntry refEntry,
+                                             boolean vertical, int screenW, int screenH) {
+        int safeW = Math.max(1, screenW);
+        int safeH = Math.max(1, screenH);
+        if (refEntry != null) {
+            Rect clipped = new Rect(refEntry.bounds);
+            if (clipped.intersect(0, 0, safeW, safeH)) {
+                int span = vertical ? clipped.height() : clipped.width();
+                if (span >= 160) {
+                    return refEntry;
+                }
+            }
+        }
+        DisplaySnapshot snap = getSnapshot(displayId);
+        if (snap == null || snap.nodes.isEmpty()) {
+            return refEntry;
+        }
+        if (refEntry != null) {
+            SnapshotEntry bestAncestor = null;
+            long bestArea = Long.MAX_VALUE;
+            for (SnapshotEntry cand : snap.nodes) {
+                if (cand == null || !cand.scrollable || !cand.visible) {
+                    continue;
+                }
+                if (!cand.bounds.contains(refEntry.centerX, refEntry.centerY)) {
+                    continue;
+                }
+                Rect clipped = new Rect(cand.bounds);
+                if (!clipped.intersect(0, 0, safeW, safeH)) {
+                    continue;
+                }
+                int span = vertical ? clipped.height() : clipped.width();
+                if (span < 160) {
+                    continue;
+                }
+                long area = (long) Math.max(1, clipped.width()) * Math.max(1, clipped.height());
+                if (area < bestArea) {
+                    bestArea = area;
+                    bestAncestor = cand;
+                }
+            }
+            return bestAncestor != null ? bestAncestor : refEntry;
+        }
+        SnapshotEntry largest = null;
+        long largestArea = 0L;
+        for (SnapshotEntry cand : snap.nodes) {
+            if (cand == null || !cand.scrollable || !cand.visible) {
+                continue;
+            }
+            Rect clipped = new Rect(cand.bounds);
+            if (!clipped.intersect(0, 0, safeW, safeH)) {
+                continue;
+            }
+            int span = vertical ? clipped.height() : clipped.width();
+            if (span < 160 || clipped.width() < 80 || clipped.height() < 80) {
+                continue;
+            }
+            long area = (long) clipped.width() * clipped.height();
+            if (area > largestArea) {
+                largestArea = area;
+                largest = cand;
+            }
+        }
+        return largest;
     }
 
     static boolean hasSnapshotRev(int displayId, long rev, String currentPkg) {
@@ -766,7 +866,7 @@ final class SnapshotCache {
             return ResolvedRef.stale(normRef, expectedRev, snapshot.rev, expectedSig.trim(),
                     entry.sig, entry);
         }
-        return ResolvedRef.ok(entry, snapshot.rev);
+        return ResolvedRef.ok(entry, snapshot.rev, snapshot.packageName);
     }
 
     static String normalizeRef(String rawRef) {

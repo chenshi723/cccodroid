@@ -447,6 +447,10 @@ final class VscreenManager {
             cachedMeta = buildMeta(meta, slotIds);
         }
 
+        // 注册完成后异步把最新黑白名单策略同步给 VsCore（shell 进程），不阻塞注册响应。
+        syncPolicyAsync(context);
+        HttpBridgeService.refreshNotification(context);
+
         JSONObject result = Json.ok();
         result.put("registered", true);
         result.put("display_id", displayId);
@@ -473,6 +477,7 @@ final class VscreenManager {
             } catch (Throwable ignored) {
             }
         }
+        HttpBridgeService.refreshNotification(context);
     }
 
     /** 核心实况；未注册或核心离线时返回带 registered/active 的说明。 */
@@ -568,6 +573,10 @@ final class VscreenManager {
                         result.put("has_frame", core.optBoolean("has_frame", false));
                         result.put("idle_exit_s", core.optLong("idle_exit_s", -1));
                         result.put("idle_remaining_s", core.optLong("idle_remaining_s", -1));
+                        result.put("trusted_display", core.optBoolean("trusted_display", false));
+                        result.put("own_focus", core.optBoolean("own_focus", false));
+                        result.put("degraded_fallback", core.optBoolean("degraded_fallback", false));
+                        result.put("degraded_reason", core.optString("degraded_reason", ""));
                         if (core.has("slots")) {
                             JSONArray coreSlots = core.optJSONArray("slots");
                             result.put("slots", coreSlots);
@@ -734,6 +743,9 @@ final class VscreenManager {
         if (!payload.has("display_id")) {
             payload.put("display_id", displayId);
         }
+        if (displayId == 0 && !payload.has("allow_display_zero")) {
+            payload.put("allow_display_zero", true);
+        }
         CoreResponse response = request(context, "POST", "/input", payload, 10000);
         if (displayId == 0) {
             // display 0 按键注入直接返回 core_id 校验后的结果（跳过虚拟屏 display_id 匹配检查）
@@ -743,18 +755,69 @@ final class VscreenManager {
     }
 
     static JSONObject launch(Context context, String component) throws Exception {
-        return launch(context, 0, component);
+        return launch(context, 0, component, false, false, false);
     }
 
     static JSONObject launch(Context context, int displayId, String component) throws Exception {
+        return launch(context, displayId, component, false, false, false);
+    }
+
+    static JSONObject launch(Context context, int displayId, String component,
+                             boolean multipleTask, boolean forceRelaunch,
+                             boolean allowMainConflict) throws Exception {
         Meta meta = loadMeta(context);
         JSONObject body = new JSONObject();
         body.put("component", component);
         if (displayId > 0) {
             body.put("display_id", displayId);
         }
+        if (multipleTask) {
+            body.put("multiple_task", true);
+        }
+        if (forceRelaunch) {
+            body.put("force_relaunch", true);
+        }
+        if (allowMainConflict) {
+            body.put("allow_main_conflict", true);
+        }
         CoreResponse response = request(context, "POST", "/launch", body, 12000);
         return parseWithIdentityCheck(meta, response, "core_unreachable");
+    }
+
+    /** 将本机 SharedPreferences 中的应用白名单/黑名单策略同步至 VsCore。 */
+    static JSONObject syncPolicy(Context context) {
+        if (context == null) {
+            return Json.error("missing_context");
+        }
+        Meta meta = loadMeta(context);
+        if (meta == null) {
+            return Json.error("vscreen_not_registered");
+        }
+        try {
+            JSONObject policy = ProtectedPackages.exportPolicyJson(context);
+            CoreResponse response = request(context, "POST", "/policy/sync", policy, 3000);
+            return parseWithCoreIdCheck(meta, response, "core_unreachable");
+        } catch (Throwable t) {
+            JSONObject err = Json.error("policy_sync_failed");
+            Json.put(err, "detail", t.getClass().getSimpleName() + ": " + t.getMessage());
+            return err;
+        }
+    }
+
+    static void syncPolicyAsync(Context context) {
+        if (context == null) {
+            return;
+        }
+        final Context app = context.getApplicationContext();
+        try {
+            TOUCH_EXECUTOR.execute(() -> {
+                try {
+                    syncPolicy(app);
+                } catch (Throwable ignored) {
+                }
+            });
+        } catch (Throwable ignored) {
+        }
     }
 
     static JSONObject waitSettle(Context context, int displayId, int quietMs,

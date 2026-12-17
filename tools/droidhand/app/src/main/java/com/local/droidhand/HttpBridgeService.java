@@ -14,6 +14,8 @@ import android.os.Build;
 import android.os.IBinder;
 import android.util.Log;
 
+import org.json.JSONObject;
+
 /** 前台服务：让本地 HTTP 桥在 App 退到后台后继续运行，并在通知栏提供「急停 AI / 恢复 AI」熔断开关。 */
 public class HttpBridgeService extends Service {
 
@@ -224,17 +226,21 @@ public class HttpBridgeService extends Service {
                 killPending).build();
 
         String title = killActive ? "DroidHand 本地桥 · 已急停" : "DroidHand 本地桥";
+        JSONObject vscreenMeta = VscreenManager.meta(this);
+        int vscreenDisplayId = vscreenMeta != null ? vscreenMeta.optInt("display_id", 0) : 0;
         String text;
         if (killActive) {
             text = "AI 写入操作已熔断 · 点击「恢复 AI」解除";
         } else if (running && port > 0) {
-            text = "127.0.0.1:" + port + " · 点击打开 DroidHand";
+            text = vscreenDisplayId > 0
+                    ? ("127.0.0.1:" + port + " · 虚拟屏 display " + vscreenDisplayId + " 运行中")
+                    : ("127.0.0.1:" + port + " · 点击打开 DroidHand");
         } else if (!lastError.isEmpty()) {
             text = "启动失败：" + lastError + " · 点击打开 DroidHand";
         } else {
             text = "正在启动本地桥… · 点击打开 DroidHand";
         }
-        return new Notification.Builder(this, CHANNEL_ID)
+        Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle(title)
                 .setContentText(text)
                 .setSmallIcon(R.drawable.ic_notification)
@@ -242,7 +248,20 @@ public class HttpBridgeService extends Service {
                 .addAction(killAction)
                 .setOngoing(true)
                 .setShowWhen(false)
-                .setCategory(Notification.CATEGORY_SERVICE)
-                .build();
+                .setCategory(Notification.CATEGORY_SERVICE);
+        if (vscreenDisplayId > 0) {
+            Intent previewIntent = new Intent(this, VscreenPreviewActivity.class);
+            previewIntent.putExtra(VscreenPreviewActivity.EXTRA_DISPLAY_ID, vscreenDisplayId);
+            previewIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            PendingIntent previewPending = PendingIntent.getActivity(
+                    this, 2, previewIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            Notification.Action previewAction = new Notification.Action.Builder(
+                    Icon.createWithResource(this, R.drawable.ic_notification),
+                    "预览副屏",
+                    previewPending).build();
+            builder.addAction(previewAction);
+        }
+        return builder.build();
     }
 }

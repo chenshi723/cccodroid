@@ -22,7 +22,7 @@ import path from "node:path";
 import readline from "node:readline";
 
 const SERVER_NAME = "droidhand";
-const SERVER_VERSION = "1.3.0";
+const SERVER_VERSION = "1.3.2";
 const MCP_PROTOCOL_VERSION = "2024-11-05";
 
 const DEFAULT_HOST = "127.0.0.1";
@@ -97,6 +97,7 @@ const PROTECTED_PACKAGES = new Set([
 ]);
 
 const HOST_PACKAGES = new Set([
+  "ha.chi.neo",
   "ha.chi.mia",
   "cc.codroid",
   "cc.fork.v4",
@@ -142,6 +143,8 @@ function candidateConfigPaths() {
     paths.push(path.join(home, ".config", "droidhand", "config.json"));
   }
   paths.push(
+    "/data/data/ha.chi.neo/files/home/.config/droidhand/config.json",
+    "/data/user/0/ha.chi.neo/files/home/.config/droidhand/config.json",
     "/data/data/ha.chi.mia/files/home/.config/droidhand/config.json",
     "/data/user/0/ha.chi.mia/files/home/.config/droidhand/config.json",
     "/data/data/com.termux/files/home/.config/droidhand/config.json",
@@ -456,13 +459,15 @@ function primaryAppMemoryPath() {
     return process.env.DROIDHAND_APP_MEMORY;
   }
   const home = os.homedir();
-  return path.join(home || "/data/user/0/ha.chi.mia/files/home", ".config", "droidhand", "app_memory.json");
+  return path.join(home || "/data/user/0/ha.chi.neo/files/home", ".config", "droidhand", "app_memory.json");
 }
 
 function candidateAppMemoryPaths() {
   const paths = [primaryAppMemoryPath()];
   if (!process.env.DROIDHAND_APP_MEMORY) {
     paths.push(
+      "/data/data/ha.chi.neo/files/home/.config/droidhand/app_memory.json",
+      "/data/user/0/ha.chi.neo/files/home/.config/droidhand/app_memory.json",
       "/data/data/ha.chi.mia/files/home/.config/droidhand/app_memory.json",
       "/data/user/0/ha.chi.mia/files/home/.config/droidhand/app_memory.json",
       "/data/data/com.termux/files/home/.config/droidhand/app_memory.json",
@@ -478,12 +483,14 @@ const SECRET_FIELD_NAMES = new Set([
   "pin",
   "token",
   "confirm_token",
+  "lease_token",
   "secret",
   "core_id",
   "authorization",
   "cookie",
   "x-droidhand-token",
   "x-droidhand-vscreen",
+  "x-droidhand-lease",
 ]);
 
 const SENSITIVE_TEXT_RE = /(?:\b(?:token|core_id|password|passcode|otp|2fa|pin|secret|authorization|cookie)\s*[:=]\s*\S+|\bBearer\s+\S+|(?:验证码|校验码|动态码|安全码|动态口令|一次性密码|支付密码).{0,16}\d{4,8})/i;
@@ -1070,8 +1077,22 @@ function findBlockedPackageInTree(treeRes, requestedPkg = "") {
   }
   if (Array.isArray(treeRes.windows)) {
     for (const win of treeRes.windows) {
-      const pkg = win && typeof win === "object" ? (win.package || win.pkg) : null;
-      if (pkg && isProtectedOrBlocked(pkg)) {
+      if (!win || typeof win !== "object") continue;
+      const pkg = win.package || win.pkg;
+      if (!pkg) continue;
+      if (isProtectedPackage(pkg)) {
+        return normalizePkg(pkg);
+      }
+      if (isHostPackage(pkg)) {
+        if (win.included !== false || win.active === true || win.focused === true) {
+          return normalizePkg(pkg);
+        }
+        continue;
+      }
+      // System overlays (e.g. status bar / HyperOS tablet dock owned by com.android.systemui)
+      // appear in windows[] metadata with included: false; do not false-block normal apps or
+      // launchers when WindowCollector has already excluded them from the tree.
+      if (win.included !== false && isProtectedOrBlocked(pkg)) {
         return normalizePkg(pkg);
       }
     }
@@ -1167,7 +1188,8 @@ function formatActionResponse(res, includeHints = true) {
 // ---------------------------------------------------------------------------
 
 async function handleObserve(args = {}) {
-  const mode = args.mode || "tree";
+  const rawMode = typeof args.mode === "string" ? args.mode.trim().toLowerCase() : "tree";
+  const mode = rawMode === "full" ? "tree" : (rawMode || "tree");
   const display = Number.isInteger(args.display) ? args.display : 0;
   const max = args.max !== undefined ? Number(args.max) : 768;
   const quality = args.quality !== undefined ? Number(args.quality) : 65;
@@ -1178,7 +1200,15 @@ async function handleObserve(args = {}) {
   }
   if (!["tree", "visual", "both", "crop"].includes(mode)) {
     return {
-      content: [{ type: "text", text: JSON.stringify({ ok: false, error: "invalid_mode", mode }) }],
+      content: [{
+        type: "text",
+        text: JSON.stringify({
+          ok: false,
+          error: "invalid_mode",
+          mode: rawMode,
+          supported: ["tree", "full", "visual", "both", "crop"],
+        }),
+      }],
       isError: true,
     };
   }
@@ -1296,12 +1326,16 @@ async function handleAct(args = {}) {
   if (args.package && isProtectedOrBlocked(args.package)) {
     return blockedErrorResponse(args.package);
   }
+  if (args.expected_package && isProtectedOrBlocked(args.expected_package)) {
+    return blockedErrorResponse(args.expected_package);
+  }
   if (action === "launch" && args.query && isProtectedOrBlocked(args.query)) {
     return blockedErrorResponse(args.query);
   }
 
   const display = Number.isInteger(args.display) ? args.display : 0;
-  const observe = args.observe !== undefined ? args.observe : "auto";
+  const rawObserve = typeof args.observe === "string" ? args.observe.trim().toLowerCase() : args.observe;
+  const observe = rawObserve === "tree" ? "full" : (args.observe !== undefined ? args.observe : "auto");
   const basePayload = {
     display,
     observe,
@@ -1309,9 +1343,12 @@ async function handleAct(args = {}) {
   for (const key of [
     "ref", "sig", "rev", "anchor", "x", "y", "x1", "y1", "x2", "y2", "cx", "cy",
     "text", "desc", "key", "uri", "alias", "query", "id", "file_path",
-    "package", "submit", "norm", "scale", "curve", "duration",
+    "package", "expected_package", "direction", "distance",
+    "submit", "norm", "scale", "curve", "duration",
     "hold_start", "dwell_end", "gone", "stable", "any", "timeout_ms",
-    "policy", "dry_run", "confirm_token",
+    "policy", "dry_run", "confirm_token", "lease_token",
+    "ime_lease", "restore_clipboard",
+    "force_relaunch", "multiple_task", "allow_main_conflict",
   ]) {
     if (args[key] !== undefined) {
       basePayload[key] = args[key];
@@ -1334,6 +1371,9 @@ async function handleAct(args = {}) {
       break;
     case "swipe":
       endpoint = "/screen/swipe";
+      break;
+    case "scroll":
+      endpoint = "/screen/scroll";
       break;
     case "pinch":
       endpoint = "/screen/pinch";
@@ -1390,6 +1430,9 @@ async function handleBatch(args = {}) {
       if (rawStep.package && isProtectedOrBlocked(rawStep.package)) {
         return blockedErrorResponse(rawStep.package);
       }
+      if (rawStep.expected_package && isProtectedOrBlocked(rawStep.expected_package)) {
+        return blockedErrorResponse(rawStep.expected_package);
+      }
       const step = { ...rawStep };
       if ((!step.op || typeof step.op !== "string" || !step.op.trim())
         && typeof step.action === "string" && step.action.trim()) {
@@ -1401,10 +1444,12 @@ async function handleBatch(args = {}) {
     }
   }
 
+  const rawObserve = typeof args.observe === "string" ? args.observe.trim().toLowerCase() : args.observe;
+  const observe = rawObserve === "tree" ? "full" : (args.observe !== undefined ? args.observe : "auto");
   const payload = {
     steps: normalizedSteps,
     display: Number.isInteger(args.display) ? args.display : 0,
-    observe: args.observe !== undefined ? args.observe : "auto",
+    observe,
     stop_on_error: args.stop_on_error !== undefined ? Boolean(args.stop_on_error) : true,
   };
   if (args.policy !== undefined) {
@@ -1418,6 +1463,9 @@ async function handleBatch(args = {}) {
   }
   if (args.confirm_token !== undefined) {
     payload.confirm_token = args.confirm_token;
+  }
+  if (args.lease_token !== undefined) {
+    payload.lease_token = args.lease_token;
   }
 
   const res = await bridge.json("/screen/batch", "POST", payload, Math.max(DEFAULT_TIMEOUT_MS, 45000));
@@ -1640,6 +1688,7 @@ async function handleManage(args = {}) {
         if (args.display !== undefined) payload.display = args.display;
         if (args.preset !== undefined) payload.preset = args.preset;
         if (args.independent_power !== undefined) payload.independent_power = args.independent_power;
+        if (args.lease_token !== undefined) payload.lease_token = args.lease_token;
         const pre = await bridge.json("/vscreen/create", "POST", payload);
         if (pre.ok) {
           res = pre;
@@ -1674,12 +1723,42 @@ async function handleManage(args = {}) {
       if (args.display !== undefined && args.display > 0) {
         payload.display = args.display;
       }
+      if (args.force_home !== undefined) {
+        payload.force_home = Boolean(args.force_home);
+      }
+      if (args.lease_token !== undefined) {
+        payload.lease_token = args.lease_token;
+      }
       res = await bridge.json("/vscreen/clear", "POST", payload);
       break;
     }
     case "vscreen_slots":
       res = await bridge.json("/vscreen/slots", "GET");
       break;
+    case "policy":
+      res = await bridge.json("/policy", "GET");
+      break;
+    case "lease_status":
+      res = await bridge.json("/lease/status", "GET");
+      break;
+    case "lease_acquire": {
+      const payload = {};
+      if (args.purpose !== undefined) {
+        payload.purpose = args.purpose;
+      } else if (args.text !== undefined) {
+        payload.purpose = args.text;
+      }
+      res = await bridge.json("/lease/acquire", "POST", payload);
+      break;
+    }
+    case "lease_release": {
+      const payload = {};
+      if (args.lease_token !== undefined) {
+        payload.lease_token = args.lease_token;
+      }
+      res = await bridge.json("/lease/release", "POST", payload);
+      break;
+    }
     case "notifications": {
       if (args.package && isProtectedOrBlocked(args.package)) {
         return blockedErrorResponse(args.package);
@@ -1708,6 +1787,7 @@ async function handleManage(args = {}) {
       if (args.key !== undefined) payload.key = args.key;
       if (args.text !== undefined) payload.text = args.text;
       if (args.package !== undefined) payload.package = args.package;
+      if (args.lease_token !== undefined) payload.lease_token = args.lease_token;
       res = await bridge.json("/notifications/reply", "POST", payload);
       break;
     }
@@ -1857,7 +1937,7 @@ const TOOLS = [
       type: "object",
       properties: {
         display: { type: "integer", description: "Target display ID (0=main display)." },
-        mode: { type: "string", enum: ["tree", "visual", "both", "crop"], description: "Observation mode (default: tree)." },
+        mode: { type: "string", enum: ["tree", "full", "visual", "both", "crop"], description: "Observation mode (default: tree; 'full' is accepted as an alias for 'tree')." },
         norm: { type: "boolean", description: "Normalize coordinates to 0-1000 (default: true)." },
         actionable: { type: "boolean", description: "Only include actionable UI nodes." },
         brief: { type: "boolean", description: "Emit brief tree representation." },
@@ -1876,13 +1956,13 @@ const TOOLS = [
   },
   {
     name: "dh_act",
-    description: "Execute a single UI or system action (tap, input, swipe, pinch, drag, key, open, launch, shortcut, share, wait) with closed-loop observation.",
+    description: "Execute a single UI or system action (tap, longpress, input, blind_input, swipe, scroll, pinch, drag, key, open, launch, shortcut, share, wait) with closed-loop observation.",
     inputSchema: {
       type: "object",
       properties: {
         action: {
           type: "string",
-          enum: ["tap", "longpress", "input", "blind_input", "swipe", "pinch", "drag", "key", "open", "launch", "shortcut", "share", "wait"],
+          enum: ["tap", "longpress", "input", "blind_input", "swipe", "scroll", "pinch", "drag", "key", "open", "launch", "shortcut", "share", "wait"],
           description: "Action type to perform.",
         },
         display: { type: "integer" },
@@ -1911,6 +1991,9 @@ const TOOLS = [
         id: { type: "string" },
         file_path: { type: "string" },
         package: { type: "string" },
+        expected_package: { type: "string", description: "Abort with 409 foreground_package_changed if current foreground package differs before acting." },
+        direction: { type: "string", enum: ["down", "up", "left", "right"], description: "Content scroll direction for action='scroll' (default: down = reveal content below)." },
+        distance: { type: "number", description: "Scroll distance ratio 0.15-0.90 within container for action='scroll' (default: 0.65)." },
         submit: { type: "boolean" },
         blind: { type: "boolean" },
         norm: { type: "boolean" },
@@ -1923,10 +2006,16 @@ const TOOLS = [
         stable: { type: "boolean" },
         any: { type: "string" },
         timeout_ms: { type: "integer" },
-        observe: { type: "string", enum: ["auto", "diff", "full", "visual", "none"], description: "Post-action observation mode (default: auto)." },
+        observe: { type: "string", enum: ["auto", "diff", "full", "tree", "visual", "none"], description: "Post-action observation mode (default: auto; 'tree' is accepted as an alias for 'full')." },
         policy: { type: "string", enum: ["normal", "safe"] },
         dry_run: { type: "boolean" },
         confirm_token: { type: "string" },
+        lease_token: { type: "string", description: "Control lease token from dh_manage(op='lease_acquire')." },
+        ime_lease: { type: "boolean", description: "Allow switching to DroidHand IME for text input (default: true on display 0, false on display > 0)." },
+        restore_clipboard: { type: "boolean", description: "Restore user clipboard after paste fallback (default: true)." },
+        force_relaunch: { type: "boolean", description: "Request force-stopping and relaunching an app on virtual display if active on main display (requires user auto-relaunch setting)." },
+        multiple_task: { type: "boolean", description: "Request FLAG_ACTIVITY_MULTIPLE_TASK when launching onto a virtual display." },
+        allow_main_conflict: { type: "boolean", description: "Skip main-display active-app conflict guard (use with care)." },
       },
       required: ["action"],
       additionalProperties: false,
@@ -1946,7 +2035,7 @@ const TOOLS = [
               op: {
                 type: "string",
                 enum: [
-                  "tap", "longpress", "input", "blind_input", "swipe", "pinch", "drag",
+                  "tap", "longpress", "input", "blind_input", "swipe", "scroll", "pinch", "drag",
                   "key", "wait_for", "wait_gone", "scroll_to", "dismiss_if", "assert",
                 ],
                 description: "Step operation name (required; 'action' is accepted as an alias).",
@@ -1983,11 +2072,14 @@ const TOOLS = [
               hold_start: { type: "integer" },
               dwell_end: { type: "integer" },
               direction: { type: "string", enum: ["up", "down", "left", "right"] },
+              distance: { type: "number", description: "Scroll distance ratio 0.15-0.90 for op='scroll' or 'scroll_to'." },
+              max_scrolls: { type: "integer", description: "Max scroll iterations for op='scroll_to' (alias: max_swipes)." },
               max_swipes: { type: "integer" },
               gone: { type: "boolean" },
               stable: { type: "boolean" },
               any: { type: "string" },
               package: { type: "string" },
+              expected_package: { type: "string", description: "Expected foreground package guard for this step." },
               timeout_ms: { type: "integer" },
               wait_ms: { type: "integer" },
               policy: { type: "string", enum: ["normal", "safe"] },
@@ -2000,10 +2092,11 @@ const TOOLS = [
         },
         display: { type: "integer" },
         norm: { type: "boolean" },
-        observe: { type: "string", enum: ["auto", "diff", "full", "visual", "none"] },
+        observe: { type: "string", enum: ["auto", "diff", "full", "tree", "visual", "none"] },
         policy: { type: "string", enum: ["normal", "safe"] },
         dry_run: { type: "boolean" },
         confirm_token: { type: "string" },
+        lease_token: { type: "string", description: "Control lease token from dh_manage(op='lease_acquire')." },
         stop_on_error: { type: "boolean" },
       },
       required: ["steps"],
@@ -2026,6 +2119,10 @@ const TOOLS = [
             "vscreen_clear",
             "vscreen_destroy",
             "vscreen_slots",
+            "policy",
+            "lease_status",
+            "lease_acquire",
+            "lease_release",
             "notifications",
             "notifications_wait",
             "notifications_reply",
@@ -2033,7 +2130,7 @@ const TOOLS = [
             "memory_get",
             "memory_record",
           ],
-          description: "Management operation.",
+          description: "Management operation. Note: kill_switch can only be queried or activated (active=true) remotely; unlocking requires manual action on device.",
         },
         display: { type: "integer" },
         query: { type: "string" },
@@ -2045,6 +2142,9 @@ const TOOLS = [
         max_slots: { type: "integer", description: "Maximum virtual display slots (1-3)." },
         idle_exit: { type: "integer", description: "Auto-destroy idle timeout in seconds (0=disable)." },
         force: { type: "boolean", description: "Force recreate virtual display if one already exists." },
+        force_home: { type: "boolean", description: "For vscreen_clear: force sending KEYCODE_HOME even if virtual display degraded without OWN_FOCUS." },
+        purpose: { type: "string", description: "For lease_acquire: short description of task purpose." },
+        lease_token: { type: "string", description: "Control lease token for lease_release or vscreen_clear." },
         package: { type: "string" },
         key: { type: "string" },
         text: { type: "string" },

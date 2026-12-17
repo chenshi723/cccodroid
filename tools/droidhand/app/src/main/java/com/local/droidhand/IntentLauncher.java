@@ -299,6 +299,36 @@ final class IntentLauncher {
         }
 
         if (display > 0) {
+            boolean forceRelaunch = req.optBoolean("force_relaunch", false);
+            boolean allowMainConflict = req.optBoolean("allow_main_conflict", false);
+            if (!resolvedPkg.isEmpty() && !ProtectedPackages.isVscreenAppAllowed(context, resolvedPkg)) {
+                JSONObject denied = Json.error("vscreen_app_not_allowed");
+                denied.put("package", resolvedPkg);
+                denied.put("allowlist_mode", ProtectedPackages.isVscreenAllowlistMode(context));
+                denied.put("hint", "目标应用不在虚拟屏白名单内（或已被用户加入黑名单），请在 DroidHand 主界面调整应用管控策略");
+                return denied;
+            }
+            if (!resolvedPkg.isEmpty() && !allowMainConflict
+                    && service != null && service.isPackageOnMainDisplay(resolvedPkg)) {
+                if (!forceRelaunch) {
+                    JSONObject conflict = Json.error("app_active_on_main_display");
+                    conflict.put("package", resolvedPkg);
+                    conflict.put("display", display);
+                    conflict.put("active_on_display", 0);
+                    conflict.put("hint", "目标应用正在主屏前台运行，已拦截以防抢走用户窗口；请先在主屏切走该应用，或在用户授权后传 force_relaunch=true");
+                    return conflict;
+                }
+                if (!SafetyPolicy.isAutoApproveRelaunch(context)) {
+                    JSONObject needApproval = Json.error("relaunch_approval_required");
+                    needApproval.put("package", resolvedPkg);
+                    needApproval.put("display", display);
+                    needApproval.put("active_on_display", 0);
+                    needApproval.put("hint", "目标应用正在主屏运行，当前未开启「主屏冲突自动重启授权」；请让用户在 DroidHand 主界面授权，或手动切走该应用");
+                    return needApproval;
+                }
+            }
+            boolean effectiveForceRelaunch = forceRelaunch
+                    && SafetyPolicy.isAutoApproveRelaunch(context);
             JSONObject spec = new JSONObject();
             if (!uriStr.isEmpty()) {
                 spec.put("uri", uriStr);
@@ -319,11 +349,23 @@ final class IntentLauncher {
             }
             spec.put("display_id", display);
             spec.put("multiple_task", multipleTask);
+            if (effectiveForceRelaunch) {
+                spec.put("force_relaunch", true);
+            }
+            if (allowMainConflict) {
+                spec.put("allow_main_conflict", true);
+            }
             spec.put("grant_read_uri", false);
             try {
                 JSONObject vsRes = VscreenManager.startActivity(context, spec);
                 if (vsRes == null) {
                     return Json.error("core_unreachable");
+                }
+                if (!vsRes.optBoolean("ok", false)
+                        && "app_active_on_main_display".equals(vsRes.optString("error"))
+                        && forceRelaunch && !effectiveForceRelaunch) {
+                    vsRes.put("error", "relaunch_approval_required");
+                    vsRes.put("hint", "目标应用正在主屏运行，当前未开启「主屏冲突自动重启授权」；请让用户在 DroidHand 主界面授权");
                 }
                 vsRes.put("display", display);
                 if (!resolvedPkg.isEmpty() && !vsRes.has("package")) {
@@ -619,6 +661,14 @@ final class IntentLauncher {
         if (!targetPkg.isEmpty() && ProtectedPackages.isBlockedOrProtected(context, targetPkg)) {
             return WindowCollector.protectedBlockedError(targetPkg);
         }
+        if (display > 0 && !targetPkg.isEmpty()
+                && !ProtectedPackages.isVscreenAppAllowed(context, targetPkg)) {
+            JSONObject denied = Json.error("vscreen_app_not_allowed");
+            denied.put("package", targetPkg);
+            denied.put("allowlist_mode", ProtectedPackages.isVscreenAllowlistMode(context));
+            denied.put("hint", "目标应用不在虚拟屏白名单内（或已被用户加入黑名单）");
+            return denied;
+        }
 
         if (mime.isEmpty()) {
             mime = inferMimeType(filename, filePath);
@@ -714,6 +764,13 @@ final class IntentLauncher {
                 String rPkg = single.activityInfo.packageName;
                 if (ProtectedPackages.isBlockedOrProtected(context, rPkg)) {
                     return WindowCollector.protectedBlockedError(rPkg);
+                }
+                if (display > 0 && !ProtectedPackages.isVscreenAppAllowed(context, rPkg)) {
+                    JSONObject denied = Json.error("vscreen_app_not_allowed");
+                    denied.put("package", rPkg);
+                    denied.put("allowlist_mode", ProtectedPackages.isVscreenAllowlistMode(context));
+                    denied.put("hint", "目标应用不在虚拟屏白名单内（或已被用户加入黑名单）");
+                    return denied;
                 }
             } else if ((resolved == null || resolved.isEmpty()) && !targetPkg.isEmpty()) {
                 return Json.error("share_target_not_found");

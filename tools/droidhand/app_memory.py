@@ -27,7 +27,7 @@ _INITIAL_DEFAULT_PATH = os.path.join(
 )
 APP_MEMORY_PATH = os.environ.get("DROIDHAND_APP_MEMORY") or _INITIAL_DEFAULT_PATH
 
-HOST_PACKAGES = frozenset({"ha.chi.mia", "cc.codroid", "cc.fork.v4"})
+HOST_PACKAGES = frozenset({"ha.chi.neo", "ha.chi.mia", "cc.codroid", "cc.fork.v4"})
 SYSTEM_BLOCKED_PACKAGES = frozenset({"com.local.droidhand", "com.android.systemui"})
 PROTECTED_PACKAGES = frozenset({
     # 系统权限、安装包确认、凭据与 VPN 授权框
@@ -55,7 +55,8 @@ PROTECTED_PACKAGES = frozenset({
 
 _SECRET_FIELD_NAMES = frozenset({
     "text", "password", "passcode", "pin", "otp", "secret", "token",
-    "confirm_token", "core_id", "bearer", "x-droidhand-token", "x-droidhand-vscreen",
+    "confirm_token", "lease_token", "core_id", "bearer",
+    "x-droidhand-token", "x-droidhand-vscreen", "x-droidhand-lease",
 })
 _SENSITIVE_TEXT_RE = re.compile(
     r"(?i)(?:\b(?:token|confirm_token|core_id|password|passcode|otp|2fa|secret)\s*[:=]\s*\S+"

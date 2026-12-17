@@ -65,6 +65,9 @@ final class BatchExecutor {
         int defaultDisplay = Math.max(0, body.optInt("display", 0));
         String defaultPolicy = body.optString("policy", "normal").trim().toLowerCase(Locale.ROOT);
         String observeMode = body.optString("observe", "none").trim().toLowerCase(Locale.ROOT);
+        if ("tree".equals(observeMode)) {
+            observeMode = "full";
+        }
         boolean stopOnError = body.optBoolean("stop_on_error", true);
         boolean defaultNorm = body.optBoolean("norm", false);
         String batchConfirmToken = body.optString("confirm_token", "").trim();
@@ -131,7 +134,8 @@ final class BatchExecutor {
                     SnapshotCache.DisplaySnapshot snap = SnapshotCache.getSnapshot(stepDisplay);
                     lastPrePkg = snap != null ? snap.packageName : "";
                     lastWasTapOrSwipe = "tap".equals(op) || "longpress".equals(op)
-                            || "swipe".equals(op) || "drag".equals(op) || "pinch".equals(op);
+                            || "swipe".equals(op) || "scroll".equals(op)
+                            || "drag".equals(op) || "pinch".equals(op);
                     int stepWait = Math.max(0, Math.min(step.optInt("wait_ms", 0), 3000));
                     boolean trackFrame = stepDisplay > 0 && stepWait <= 0
                             && (lastWasTapOrSwipe || "key".equals(op));
@@ -161,7 +165,8 @@ final class BatchExecutor {
                     }
                     if (stopOnError
                             || "protected_package_blocked".equals(stepResult.optString("error"))
-                            || "kill_switch_active".equals(stepResult.optString("error"))) {
+                            || "kill_switch_active".equals(stepResult.optString("error"))
+                            || "foreground_package_changed".equals(stepResult.optString("error"))) {
                         break;
                     }
                 }
@@ -192,10 +197,13 @@ final class BatchExecutor {
         out.put("results", results);
 
         boolean blockedOrKilled = "protected_package_blocked".equals(firstError)
-                || "kill_switch_active".equals(firstError);
+                || "kill_switch_active".equals(firstError)
+                || "foreground_package_changed".equals(firstError);
         if (blockedOrKilled) {
             SnapshotCache.clear(lastDisplay);
-            if (!"none".equals(observeMode) && !"kill_switch_active".equals(firstError)) {
+            if (!"none".equals(observeMode)
+                    && !"kill_switch_active".equals(firstError)
+                    && !"foreground_package_changed".equals(firstError)) {
                 JSONObject blockedObs = Json.error("protected_package_blocked");
                 blockedObs.put("mode", "blocked");
                 out.put("observation", blockedObs);
@@ -263,6 +271,9 @@ final class BatchExecutor {
             case "swipe":
                 return executeSwipeStep(context, service, step, display, policy, norm,
                         dryRun, confirmToken, screenW, screenH);
+            case "scroll":
+                return executeScrollStep(context, service, step, display, policy,
+                        dryRun, confirmToken, screenW, screenH);
             case "pinch":
                 return executePinchStep(context, service, step, display, policy, norm,
                         dryRun, confirmToken, screenW, screenH);
@@ -295,6 +306,8 @@ final class BatchExecutor {
             throws Exception {
         String opName = longPress ? "longpress" : "tap";
         String ref = step.optString("ref", "").trim();
+        String expectedPkg = step.optString("expected_package", "").trim();
+        long expectedRev = step.optLong("rev", 0L);
         String anchor = step.optString("anchor", "").trim().toLowerCase(Locale.ROOT);
         if (!DroidAccessibilityService.isValidAnchor(anchor)) {
             JSONObject err = Json.error("invalid_parameter");
@@ -308,7 +321,6 @@ final class BatchExecutor {
         SnapshotCache.SnapshotEntry resolvedEntry = null;
 
         if (!ref.isEmpty()) {
-            long expectedRev = step.optLong("rev", 0L);
             String expectedSig = step.optString("sig", "").trim();
             SnapshotCache.ResolvedRef resolved =
                     service.resolveElementRef(display, ref, expectedRev, expectedSig);
@@ -319,6 +331,9 @@ final class BatchExecutor {
                 return Json.error("password_field_refused");
             }
             resolvedEntry = resolved.entry;
+            if (expectedPkg.isEmpty()) {
+                expectedPkg = resolved.targetPackage();
+            }
             int[] pt = DroidAccessibilityService.resolveAnchorPoint(
                     resolved.entry.bounds, anchor, screenW, screenH);
             x = pt[0];
@@ -331,6 +346,9 @@ final class BatchExecutor {
             if (x < 0 || y < 0) {
                 return Json.error("invalid_coordinates");
             }
+            if (expectedPkg.isEmpty() && expectedRev > 0L) {
+                expectedPkg = SnapshotCache.packageForRev(display, expectedRev);
+            }
             DroidAccessibilityService.TargetInfo info =
                     service.resolveTargetAt(display, x, y, null);
             if (info != null) {
@@ -342,6 +360,15 @@ final class BatchExecutor {
                         x + 24, y + 24);
             }
         } else {
+            if (expectedPkg.isEmpty() && expectedRev > 0L) {
+                expectedPkg = SnapshotCache.packageForRev(display, expectedRev);
+            }
+            if (!expectedPkg.isEmpty()) {
+                JSONObject fgGuard = service.checkForegroundPackage(display, expectedPkg, -1, -1);
+                if (fgGuard != null) {
+                    return fgGuard;
+                }
+            }
             String textQ = step.optString("text", "").trim();
             String descQ = step.optString("desc", "").trim();
             String query = !textQ.isEmpty() ? textQ : descQ;
@@ -413,6 +440,12 @@ final class BatchExecutor {
             return res;
         }
 
+        if (!expectedPkg.isEmpty()) {
+            JSONObject fgGuard = service.checkForegroundPackage(display, expectedPkg, x, y);
+            if (fgGuard != null) {
+                return fgGuard;
+            }
+        }
         JSONObject coordSafety = service.checkActionSafety(display, x, y);
         if (coordSafety != null) {
             return coordSafety;
@@ -457,6 +490,8 @@ final class BatchExecutor {
         }
         String text = step.optString("text", "");
         String ref = step.optString("ref", "").trim();
+        String expectedPkg = step.optString("expected_package", "").trim();
+        long expectedRev = step.optLong("rev", 0L);
         int x = -1;
         int y = -1;
         Rect targetBounds = null;
@@ -464,28 +499,44 @@ final class BatchExecutor {
 
         if (!ref.isEmpty()) {
             SnapshotCache.ResolvedRef resolved = service.resolveElementRef(
-                    display, ref, step.optLong("rev", 0L), step.optString("sig", "").trim());
+                    display, ref, expectedRev, step.optString("sig", "").trim());
             if (!resolved.ok) {
                 return resolved.toErrorJson();
             }
             if (resolved.entry.password) {
                 return Json.error("password_field_refused");
             }
+            if (expectedPkg.isEmpty()) {
+                expectedPkg = resolved.targetPackage();
+            }
             x = resolved.entry.centerX;
             y = resolved.entry.centerY;
             targetBounds = resolved.entry.bounds;
             targetDesc = resolved.entry.label;
-        } else if (step.has("x") && step.has("y")) {
-            x = resolveCoord(step.optInt("x", -1), norm, screenW);
-            y = resolveCoord(step.optInt("y", -1), norm, screenH);
-            if (x < 0 || y < 0) {
-                return Json.error("invalid_coordinates");
+        } else {
+            if (expectedPkg.isEmpty() && expectedRev > 0L) {
+                expectedPkg = SnapshotCache.packageForRev(display, expectedRev);
             }
-            DroidAccessibilityService.TargetInfo info =
-                    service.resolveTargetAt(display, x, y, null);
-            if (info != null) {
-                targetDesc = info.label;
-                targetBounds = info.bounds;
+            if (step.has("x") && step.has("y")) {
+                x = resolveCoord(step.optInt("x", -1), norm, screenW);
+                y = resolveCoord(step.optInt("y", -1), norm, screenH);
+                if (x < 0 || y < 0) {
+                    return Json.error("invalid_coordinates");
+                }
+                DroidAccessibilityService.TargetInfo info =
+                        service.resolveTargetAt(display, x, y, null);
+                if (info != null) {
+                    targetDesc = info.label;
+                    targetBounds = info.bounds;
+                }
+            }
+        }
+
+        if (!expectedPkg.isEmpty()) {
+            JSONObject fgGuard = service.checkForegroundPackage(
+                    display, expectedPkg, (x >= 0 && y >= 0) ? x : -1, (x >= 0 && y >= 0) ? y : -1);
+            if (fgGuard != null) {
+                return fgGuard;
             }
         }
 
@@ -503,8 +554,8 @@ final class BatchExecutor {
         boolean tapWanted = (x >= 0 && y >= 0) && step.optBoolean("tap", true);
         boolean clear = step.optBoolean("clear", false);
         boolean submit = step.optBoolean("submit", false);
-        boolean imeLease = step.optBoolean("ime_lease", true);
-        boolean restoreClipboard = step.optBoolean("restore_clipboard", false);
+        boolean imeLease = step.optBoolean("ime_lease", display == 0);
+        boolean restoreClipboard = step.optBoolean("restore_clipboard", true);
 
         String l2Desc = targetDesc.isEmpty() ? text : (targetDesc + " " + text);
         JSONObject l2Gate = checkL2Gate(
@@ -542,28 +593,46 @@ final class BatchExecutor {
         }
         String text = step.optString("text", "");
         String ref = step.optString("ref", "").trim();
+        String expectedPkg = step.optString("expected_package", "").trim();
+        long expectedRev = step.optLong("rev", 0L);
         int x = -1;
         int y = -1;
         Rect targetBounds = null;
         String targetDesc = "";
         if (!ref.isEmpty()) {
             SnapshotCache.ResolvedRef resolved = service.resolveElementRef(
-                    display, ref, step.optLong("rev", 0L), step.optString("sig", "").trim());
+                    display, ref, expectedRev, step.optString("sig", "").trim());
             if (!resolved.ok) {
                 return resolved.toErrorJson();
             }
             if (resolved.entry.password) {
                 return Json.error("password_field_refused");
             }
+            if (expectedPkg.isEmpty()) {
+                expectedPkg = resolved.targetPackage();
+            }
             x = resolved.entry.centerX;
             y = resolved.entry.centerY;
             targetBounds = resolved.entry.bounds;
             targetDesc = resolved.entry.label;
-        } else if (step.has("x") && step.has("y")) {
-            x = resolveCoord(step.optInt("x", -1), norm, screenW);
-            y = resolveCoord(step.optInt("y", -1), norm, screenH);
-            if (x < 0 || y < 0) {
-                return Json.error("invalid_coordinates");
+        } else {
+            if (expectedPkg.isEmpty() && expectedRev > 0L) {
+                expectedPkg = SnapshotCache.packageForRev(display, expectedRev);
+            }
+            if (step.has("x") && step.has("y")) {
+                x = resolveCoord(step.optInt("x", -1), norm, screenW);
+                y = resolveCoord(step.optInt("y", -1), norm, screenH);
+                if (x < 0 || y < 0) {
+                    return Json.error("invalid_coordinates");
+                }
+            }
+        }
+
+        if (!expectedPkg.isEmpty()) {
+            JSONObject fgGuard = service.checkForegroundPackage(
+                    display, expectedPkg, (x >= 0 && y >= 0) ? x : -1, (x >= 0 && y >= 0) ? y : -1);
+            if (fgGuard != null) {
+                return fgGuard;
             }
         }
 
@@ -594,7 +663,7 @@ final class BatchExecutor {
         }
         boolean tapWanted = (x >= 0 && y >= 0) && step.optBoolean("tap", true);
         boolean submit = step.optBoolean("submit", false);
-        boolean restoreClipboard = step.optBoolean("restore_clipboard", false);
+        boolean restoreClipboard = step.optBoolean("restore_clipboard", true);
 
         JSONObject l2Gate = checkL2Gate(
                 service, display, "blind_input",
@@ -621,6 +690,17 @@ final class BatchExecutor {
         int duration = Math.max(50, Math.min(step.optInt("duration", 300), 3000));
         float curve = (float) step.optDouble("curve", 0.0);
 
+        String expectedPkg = step.optString("expected_package", "").trim();
+        long expectedRev = step.optLong("rev", 0L);
+        if (expectedPkg.isEmpty() && expectedRev > 0L) {
+            expectedPkg = SnapshotCache.packageForRev(display, expectedRev);
+        }
+        if (!expectedPkg.isEmpty()) {
+            JSONObject fgGuard = service.checkForegroundPackage(display, expectedPkg, x1, y1);
+            if (fgGuard != null) {
+                return fgGuard;
+            }
+        }
         JSONObject s1 = service.checkActionSafety(display, x1, y1);
         if (s1 != null) {
             return s1;
@@ -656,6 +736,104 @@ final class BatchExecutor {
         return service.swipe(x1, y1, x2, y2, duration, curve, false, 0f, 0f);
     }
 
+    private static JSONObject executeScrollStep(Context context, DroidAccessibilityService service,
+                                                JSONObject step, int display, String policy,
+                                                boolean dryRun, String confirmToken,
+                                                int screenW, int screenH) throws Exception {
+        String direction = step.optString("direction", "down").trim().toLowerCase(Locale.ROOT);
+        if (direction.isEmpty()) {
+            direction = "down";
+        }
+        if (!DroidAccessibilityService.isValidScrollDirection(direction)) {
+            JSONObject err = Json.error("invalid_parameter");
+            err.put("parameter", "direction");
+            return err;
+        }
+        float distance = (float) step.optDouble("distance", 0.65);
+        distance = Math.max(0.15f, Math.min(distance, 0.90f));
+        int duration = Math.max(80, Math.min(step.optInt("duration", 280), 2000));
+        String ref = step.optString("ref", "").trim();
+        long expectedRev = step.optLong("rev", 0L);
+        String expectedSig = step.optString("sig", "").trim();
+        String expectedPkg = step.optString("expected_package", "").trim();
+        boolean vertical = "down".equals(direction) || "up".equals(direction);
+
+        SnapshotCache.SnapshotEntry refEntry = null;
+        if (!ref.isEmpty()) {
+            SnapshotCache.ResolvedRef resolved =
+                    service.resolveElementRef(display, ref, expectedRev, expectedSig);
+            if (!resolved.ok) {
+                return resolved.toErrorJson();
+            }
+            refEntry = resolved.entry;
+            if (expectedPkg.isEmpty()) {
+                expectedPkg = resolved.targetPackage();
+            }
+        } else if (expectedPkg.isEmpty() && expectedRev > 0L) {
+            expectedPkg = SnapshotCache.packageForRev(display, expectedRev);
+        }
+
+        SnapshotCache.SnapshotEntry containerEntry = SnapshotCache.findScrollContainer(
+                display, refEntry, vertical, screenW, screenH);
+        Rect containerBounds = containerEntry != null ? containerEntry.bounds : null;
+        int[] swipePts = DroidAccessibilityService.computeScrollSwipe(
+                containerBounds, direction, distance, screenW, screenH);
+        int x1 = swipePts[0];
+        int y1 = swipePts[1];
+        int x2 = swipePts[2];
+        int y2 = swipePts[3];
+        Rect effectiveRect = new Rect(swipePts[4], swipePts[5], swipePts[6], swipePts[7]);
+
+        if (!expectedPkg.isEmpty()) {
+            JSONObject fgGuard = service.checkForegroundPackage(display, expectedPkg, x1, y1);
+            if (fgGuard != null) {
+                return fgGuard;
+            }
+        }
+        JSONObject s1 = service.checkActionSafety(display, x1, y1);
+        if (s1 != null) {
+            return s1;
+        }
+        JSONObject s2 = service.checkActionSafety(display, x2, y2);
+        if (s2 != null) {
+            return s2;
+        }
+        JSONObject l2Gate = checkL2Gate(
+                service, display, "scroll", containerEntry != null ? containerEntry.label : "",
+                effectiveRect, policy, dryRun, confirmToken);
+        if (l2Gate != null) {
+            return l2Gate;
+        }
+
+        JSONObject result;
+        if (display > 0) {
+            JSONObject payload = new JSONObject();
+            payload.put("action", "swipe");
+            payload.put("x1", x1);
+            payload.put("y1", y1);
+            payload.put("x2", x2);
+            payload.put("y2", y2);
+            payload.put("duration", duration);
+            result = VscreenManager.input(context, display, payload);
+            DroidAccessibilityService.invalidateRequestScope();
+            if (result == null) {
+                return Json.error("core_unreachable");
+            }
+        } else {
+            result = service.swipe(x1, y1, x2, y2, duration, 0f, false, 0f, 0f);
+        }
+        if (result.optBoolean("ok", false)) {
+            result.put("direction", direction);
+            result.put("distance", distance);
+            result.put("from", new JSONArray().put(x1).put(y1));
+            result.put("to", new JSONArray().put(x2).put(y2));
+            if (containerEntry != null && !containerEntry.ref.isEmpty()) {
+                result.put("container_ref", containerEntry.ref);
+            }
+        }
+        return result;
+    }
+
     private static JSONObject executePinchStep(Context context, DroidAccessibilityService service,
                                                JSONObject step, int display, String policy,
                                                boolean norm, boolean dryRun, String confirmToken,
@@ -685,6 +863,17 @@ final class BatchExecutor {
         float angle = (float) step.optDouble("angle", 0.0);
         long duration = Math.max(80L, Math.min(step.optLong("duration", 300L), 3000L));
 
+        String expectedPkg = step.optString("expected_package", "").trim();
+        long expectedRev = step.optLong("rev", 0L);
+        if (expectedPkg.isEmpty() && expectedRev > 0L) {
+            expectedPkg = SnapshotCache.packageForRev(display, expectedRev);
+        }
+        if (!expectedPkg.isEmpty()) {
+            JSONObject fgGuard = service.checkForegroundPackage(display, expectedPkg, cx, cy);
+            if (fgGuard != null) {
+                return fgGuard;
+            }
+        }
         JSONObject safety = service.checkActionSafety(display, cx, cy);
         if (safety != null) {
             return safety;
@@ -728,6 +917,17 @@ final class BatchExecutor {
         long dwellEnd = step.optLong("dwell_end", 150L);
         long duration = step.optLong("duration", 500L);
 
+        String expectedPkg = step.optString("expected_package", "").trim();
+        long expectedRev = step.optLong("rev", 0L);
+        if (expectedPkg.isEmpty() && expectedRev > 0L) {
+            expectedPkg = SnapshotCache.packageForRev(display, expectedRev);
+        }
+        if (!expectedPkg.isEmpty()) {
+            JSONObject fgGuard = service.checkForegroundPackage(display, expectedPkg, x1, y1);
+            if (fgGuard != null) {
+                return fgGuard;
+            }
+        }
         JSONObject s1 = service.checkActionSafety(display, x1, y1);
         if (s1 != null) {
             return s1;
@@ -838,45 +1038,69 @@ final class BatchExecutor {
         }
         boolean exact = step.optBoolean("exact", false);
         String direction = step.optString("direction", "down").trim().toLowerCase(Locale.ROOT);
-        int maxScrolls = Math.max(1, Math.min(step.optInt("max_scrolls", 5), 15));
-        int duration = Math.max(80, Math.min(step.optInt("duration", 350), 1500));
-
-        int x1;
-        int y1;
-        int x2;
-        int y2;
-        if ("up".equals(direction)) {
-            x1 = screenW / 2;
-            y1 = Math.round(screenH * 0.25f);
-            x2 = screenW / 2;
-            y2 = Math.round(screenH * 0.75f);
-        } else if ("left".equals(direction)) {
-            x1 = Math.round(screenW * 0.25f);
-            y1 = screenH / 2;
-            x2 = Math.round(screenW * 0.75f);
-            y2 = screenH / 2;
-        } else if ("right".equals(direction)) {
-            x1 = Math.round(screenW * 0.75f);
-            y1 = screenH / 2;
-            x2 = Math.round(screenW * 0.25f);
-            y2 = screenH / 2;
-        } else {
-            // 默认向下滚动（手指从下往上划）
-            x1 = screenW / 2;
-            y1 = Math.round(screenH * 0.75f);
-            x2 = screenW / 2;
-            y2 = Math.round(screenH * 0.25f);
+        if (direction.isEmpty()) {
+            direction = "down";
         }
+        if (!DroidAccessibilityService.isValidScrollDirection(direction)) {
+            JSONObject err = Json.error("invalid_parameter");
+            err.put("parameter", "direction");
+            return err;
+        }
+        int rawMax = step.has("max_scrolls")
+                ? step.optInt("max_scrolls", 5)
+                : step.optInt("max_swipes", 5);
+        int maxScrolls = Math.max(1, Math.min(rawMax, 15));
+        int duration = Math.max(80, Math.min(step.optInt("duration", 350), 1500));
+        float distance = (float) step.optDouble("distance", 0.65);
+        boolean vertical = "down".equals(direction) || "up".equals(direction);
+
+        String ref = step.optString("ref", "").trim();
+        long expectedRev = step.optLong("rev", 0L);
+        String expectedPkg = step.optString("expected_package", "").trim();
+        SnapshotCache.SnapshotEntry refEntry = null;
+        if (!ref.isEmpty()) {
+            SnapshotCache.ResolvedRef resolved = service.resolveElementRef(
+                    display, ref, expectedRev, step.optString("sig", "").trim());
+            if (!resolved.ok) {
+                return resolved.toErrorJson();
+            }
+            refEntry = resolved.entry;
+            if (expectedPkg.isEmpty()) {
+                expectedPkg = resolved.targetPackage();
+            }
+        } else if (expectedPkg.isEmpty() && expectedRev > 0L) {
+            expectedPkg = SnapshotCache.packageForRev(display, expectedRev);
+        }
+        SnapshotCache.SnapshotEntry containerEntry = SnapshotCache.findScrollContainer(
+                display, refEntry, vertical, screenW, screenH);
+        int[] swipePts = DroidAccessibilityService.computeScrollSwipe(
+                containerEntry != null ? containerEntry.bounds : null,
+                direction, distance, screenW, screenH);
+        int x1 = swipePts[0];
+        int y1 = swipePts[1];
+        int x2 = swipePts[2];
+        int y2 = swipePts[3];
 
         String prevFingerprint = "";
         for (int s = 0; s <= maxScrolls; s++) {
             if (SafetyPolicy.isKillSwitchActive()) {
                 return Json.error("kill_switch_active");
             }
-            JSONObject safety = service.checkActionSafety(display, -1, -1);
+            if (!expectedPkg.isEmpty()) {
+                JSONObject fgGuard = service.checkForegroundPackage(display, expectedPkg, x1, y1);
+                if (fgGuard != null) {
+                    return fgGuard;
+                }
+            }
+            JSONObject safety = service.checkActionSafety(display, x1, y1);
             if (safety != null) {
                 SnapshotCache.clear(display);
                 return safety;
+            }
+            JSONObject safety2 = service.checkActionSafety(display, x2, y2);
+            if (safety2 != null) {
+                SnapshotCache.clear(display);
+                return safety2;
             }
             DroidAccessibilityService.invalidateRequestScope();
             JSONObject found = service.find(query, exact, 5, "", false, display);

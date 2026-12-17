@@ -817,11 +817,19 @@ final class InputController {
                     try {
                         focused = entry.root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
                         if (focused != null && focused.isEditable() && focused.isEnabled()) {
-                            target = focused;
-                            targetWindow = entry.id;
-                            targetPackage = entry.packageName;
-                            focused = null;
-                            break;
+                            boolean matchesPoint = true;
+                            if (px >= 0 && py >= 0) {
+                                Rect fb = new Rect();
+                                focused.getBoundsInScreen(fb);
+                                matchesPoint = fb.contains(px, py);
+                            }
+                            if (matchesPoint) {
+                                target = focused;
+                                targetWindow = entry.id;
+                                targetPackage = entry.packageName;
+                                focused = null;
+                                break;
+                            }
                         }
                     } catch (Throwable ignored) {
                     } finally {
@@ -830,7 +838,8 @@ final class InputController {
                 }
             }
 
-            if (target == null) {
+            // 仅当未显式指定坐标时才兜底全窗口首个输入框；避免显式指向终端画布/自绘视图时错填到页面上其他 EditText。
+            if (target == null && (px < 0 || py < 0)) {
                 for (WindowCollector.WindowEntry entry : included) {
                     findFirstEditable(entry.root, entry.id, entry.packageName,
                             search, guard, 0);
@@ -860,7 +869,12 @@ final class InputController {
         try {
             if (target == null) {
                 JSONObject error = Json.error("no_editable_field");
-                error.put("hint", "先点击输入框，或传 x/y 指定输入框位置");
+                if (px >= 0 && py >= 0) {
+                    error.put("non_editable_target", true);
+                    error.put("hint", "目标位置不是标准可编辑 EditText（如终端画布/自绘视图）；需走 DroidHand 隐形输入法或 VsCore 按键/粘贴通道");
+                } else {
+                    error.put("hint", "先点击输入框，或传 x/y 指定输入框位置");
+                }
                 error.put("display", display);
                 error.put("windows", windows);
                 return error;
@@ -959,6 +973,125 @@ final class InputController {
             target.getBoundsInScreen(bounds);
             result.put("center", new JSONArray().put(bounds.centerX()).put(bounds.centerY()));
             return result;
+        } finally {
+            WindowCollector.safeRecycle(target);
+        }
+    }
+
+    private static boolean supportsAction(AccessibilityNodeInfo node, int actionId) {
+        if (node == null) {
+            return false;
+        }
+        try {
+            List<AccessibilityNodeInfo.AccessibilityAction> actions = node.getActionList();
+            if (actions != null) {
+                for (AccessibilityNodeInfo.AccessibilityAction action : actions) {
+                    if (action != null && action.getId() == actionId) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    /**
+     * 针对非标准 EditText（如终端画布/自定义视图）的纯无障碍粘贴兜底：
+     * 仅在当前输入焦点节点明确声明支持 ACTION_PASTE 且非密码框时，走敏感剪贴板备份/恢复粘贴。
+     */
+    JSONObject pasteFocusedNonEditableInSnapshot(AccessibilityService service, Handler mainHandler,
+                                                 WindowCollector.Snapshot snapshot, String value,
+                                                 int px, int py, int display, boolean submit,
+                                                 boolean restoreClipboard) throws JSONException {
+        if (snapshot == null || value == null || value.isEmpty()
+                || ClipboardHelper.isTooLarge(value)) {
+            return null;
+        }
+        List<WindowCollector.WindowEntry> included = snapshot.includedEntries();
+        if (included.isEmpty()) {
+            return null;
+        }
+        AccessibilityNodeInfo target = null;
+        int targetWindow = -1;
+        String targetPackage = "";
+        try {
+            for (WindowCollector.WindowEntry entry : included) {
+                if (px >= 0 && py >= 0 && !entry.bounds.contains(px, py)) {
+                    continue;
+                }
+                AccessibilityNodeInfo focused = null;
+                try {
+                    focused = entry.root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+                    if (focused != null && focused.isEnabled() && !focused.isPassword()
+                            && supportsAction(focused, AccessibilityNodeInfo.ACTION_PASTE)) {
+                        target = focused;
+                        targetWindow = entry.id;
+                        targetPackage = entry.packageName;
+                        focused = null;
+                        break;
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    WindowCollector.safeRecycle(focused);
+                }
+            }
+            if (target == null) {
+                return null;
+            }
+            ClipboardManager clipboard =
+                    (ClipboardManager) service.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (clipboard == null) {
+                return null;
+            }
+            boolean pasted = false;
+            if (restoreClipboard) {
+                ClipboardHelper.Backup backup =
+                        ClipboardHelper.backupAndSetSensitive(clipboard, "DroidHand", value);
+                pasted = target.performAction(AccessibilityNodeInfo.ACTION_PASTE);
+                if (pasted) {
+                    ClipboardHelper.scheduleRestoreOrClear(
+                            mainHandler, clipboard, backup,
+                            ClipboardHelper.DEFAULT_CLEAR_DELAY_MS);
+                } else {
+                    ClipboardHelper.restoreOrClearIfUnchanged(clipboard, backup);
+                }
+            } else {
+                long seq = ClipboardHelper.setSensitiveClipboard(clipboard, "DroidHand", value);
+                pasted = target.performAction(AccessibilityNodeInfo.ACTION_PASTE);
+                if (pasted) {
+                    ClipboardHelper.scheduleClearIfUnchanged(
+                            mainHandler, clipboard, seq,
+                            ClipboardHelper.DEFAULT_CLEAR_DELAY_MS);
+                } else {
+                    ClipboardHelper.clearImmediately(clipboard);
+                }
+            }
+            if (!pasted) {
+                return null;
+            }
+            boolean submitted = false;
+            if (submit) {
+                submitted = performImeEnter(target);
+            }
+            JSONObject res = Json.ok();
+            res.put("method", "focused_paste");
+            res.put("chars", value.length());
+            res.put("package", targetPackage);
+            res.put("display", display);
+            res.put("window", targetWindow);
+            res.put("class", TreeWalker.simpleClass(target));
+            res.put("clipboard_clear_scheduled", true);
+            if (submit) {
+                res.put("submitted", submitted);
+                if (submitted) {
+                    res.put("submit_method", "action_ime_enter");
+                }
+            }
+            return res;
+        } catch (Throwable t) {
+            Log.w(TAG, "focused non-editable paste fallback failed", t);
+            return null;
         } finally {
             WindowCollector.safeRecycle(target);
         }

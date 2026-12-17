@@ -200,6 +200,10 @@ public final class VsCore {
         ImageReader reader;
         HandlerThread frameThread;
         String missingFlags = "";
+        boolean trustedDisplay;
+        boolean ownFocus;
+        boolean degradedFallback;
+        String degradedReason = "";
         volatile boolean displayPaused;
         volatile boolean idleSurface;
         volatile boolean destroyed;
@@ -445,6 +449,8 @@ public final class VsCore {
             }
         }
         mainHandler = new Handler(Looper.getMainLooper());
+        startupStage = "SHARED_MEM";
+        initApplicationSharedMemoryIfNeeded();
         startupStage = "CONTEXT";
         context = systemContext();
         // DisplayManagerService 校验 createVirtualDisplay 的 packageName 必须属于调用 uid。
@@ -578,6 +584,35 @@ public final class VsCore {
                 return this;
             }
         };
+    }
+
+    /**
+     * Android 17 / HyperOS 4 兼容：app_process 独立进程缺少 ApplicationSharedMemory 初始化，
+     * 直接调 ActivityThread.systemMain()/DisplayManager 会抛出 ApplicationSharedMemory not initialized
+     * 并导致虚拟屏创建失败（DISPLAY_GONE）。此处通过反射提前初始化（低版本无此类时静默跳过）。
+     */
+    private static void initApplicationSharedMemoryIfNeeded() {
+        try {
+            Class<?> cls = Class.forName("com.android.internal.os.ApplicationSharedMemory");
+            try {
+                Method getInst = cls.getMethod("getInstance");
+                if (getInst.invoke(null) != null) {
+                    return;
+                }
+            } catch (Throwable ignored) {
+                // 未初始化时 getInstance() 会抛 IllegalStateException，继续创建并挂载。
+            }
+            Method create = cls.getMethod("create");
+            Object mem = create.invoke(null);
+            if (mem != null) {
+                Method setInst = cls.getMethod("setInstance", cls);
+                setInst.invoke(null, mem);
+            }
+        } catch (ClassNotFoundException ignored) {
+            // Android 14 及以下不存在此类。
+        } catch (Throwable t) {
+            rememberError(t);
+        }
     }
 
     private static Context systemContext() throws Exception {
@@ -765,31 +800,58 @@ public final class VsCore {
                     slot.reader.getSurface(), flags, displayCallback, mainHandler);
         } catch (SecurityException | IllegalArgumentException denied) {
             rememberError(denied);
+            // 阶段 1：先回退独立电源组标志（ownDisplayGroup / alwaysUnlocked）
             if ((flags & (ownDisplayGroupFlag | alwaysUnlockedFlag)) != 0) {
                 flags &= ~(ownDisplayGroupFlag | alwaysUnlockedFlag);
                 try {
                     createdVd = displayManager.createVirtualDisplay(DISPLAY_NAME, w, h, dpi,
                             slot.reader.getSurface(), flags, displayCallback, mainHandler);
                 } catch (SecurityException | IllegalArgumentException denied2) {
-                    if (!trusted) {
-                        releaseSlotResources(slot);
-                        throw denied2;
-                    }
                     rememberError(denied2);
-                    flags &= ~(trustedFlag | ownFocusFlag);
+                    createdVd = null;
+                }
+            }
+            // 阶段 2：仅丢弃 OWN_FOCUS，尽量保留 TRUSTED（避免连带失去高信任度注入权限）
+            if (createdVd == null && ownFocusFlag != 0 && (flags & ownFocusFlag) != 0) {
+                flags &= ~ownFocusFlag;
+                slot.degradedFallback = true;
+                slot.degradedReason = "own_focus_dropped";
+                try {
                     createdVd = displayManager.createVirtualDisplay(DISPLAY_NAME, w, h, dpi,
                             slot.reader.getSurface(), flags, displayCallback, mainHandler);
+                } catch (SecurityException | IllegalArgumentException denied3) {
+                    rememberError(denied3);
+                    createdVd = null;
                 }
-            } else {
-                if (!trusted) {
-                    releaseSlotResources(slot);
-                    throw denied;
-                }
-                // TRUSTED / OWN_FOCUS 被 ROM 拒绝时同时清除两者，退回普通 public 显示。
-                flags &= ~(trustedFlag | ownFocusFlag);
-                createdVd = displayManager.createVirtualDisplay(DISPLAY_NAME, w, h, dpi,
-                        slot.reader.getSurface(), flags, displayCallback, mainHandler);
             }
+            // 阶段 3：最后才丢弃 TRUSTED 回退到普通 public 显示，并显式标记降级
+            if (createdVd == null && trustedFlag != 0 && (flags & trustedFlag) != 0) {
+                flags &= ~(trustedFlag | ownFocusFlag);
+                slot.degradedFallback = true;
+                slot.degradedReason = "trusted_and_own_focus_dropped";
+                try {
+                    createdVd = displayManager.createVirtualDisplay(DISPLAY_NAME, w, h, dpi,
+                            slot.reader.getSurface(), flags, displayCallback, mainHandler);
+                } catch (SecurityException | IllegalArgumentException denied4) {
+                    releaseSlotResources(slot);
+                    throw denied4;
+                }
+            }
+            if (createdVd == null) {
+                releaseSlotResources(slot);
+                throw denied;
+            }
+        }
+
+        slot.trustedDisplay = trustedFlag != 0 && (flags & trustedFlag) != 0;
+        slot.ownFocus = ownFocusFlag != 0 && (flags & ownFocusFlag) != 0;
+        if (trusted && !slot.trustedDisplay && !slot.degradedFallback) {
+            slot.degradedFallback = true;
+            slot.degradedReason = "trusted_flag_unavailable";
+        } else if (trusted && Build.VERSION.SDK_INT >= 34 && !slot.ownFocus
+                && !slot.degradedFallback) {
+            slot.degradedFallback = true;
+            slot.degradedReason = "own_focus_flag_unavailable";
         }
 
         if (createdVd == null) {
@@ -1506,6 +1568,15 @@ public final class VsCore {
                 JSONObject res = imeStatusJson();
                 return sendJsonKeepAlive(out, statusForResponse(res), res, keepAlive);
             }
+            case "/policy": {
+                JSONObject res = ProtectedPackages.exportPolicyJson(null);
+                return sendJsonKeepAlive(out, 200, res, keepAlive);
+            }
+            case "/policy/sync": {
+                touchActivity();
+                JSONObject res = syncPolicyEndpoint(body);
+                return sendJsonKeepAlive(out, statusForResponse(res), res, keepAlive);
+            }
             case "/slots": {
                 JSONObject res = slotsListJson();
                 return sendJsonKeepAlive(out, 200, res, keepAlive);
@@ -1591,6 +1662,8 @@ public final class VsCore {
             case "protected_package_blocked":
             case "uri_scheme_forbidden":
             case "action_forbidden":
+            case "vscreen_app_not_allowed":
+            case "main_display_input_forbidden":
                 return 403;
             case "not_found":
             case "display_not_found":
@@ -1600,6 +1673,8 @@ public final class VsCore {
             case "request_timeout":
                 return 408;
             case "slot_limit_reached":
+            case "app_active_on_main_display":
+            case "launched_on_wrong_display":
                 return 409;
             case "body_too_large":
             case "clipboard_too_large":
@@ -1651,7 +1726,7 @@ public final class VsCore {
                 provided.getBytes(StandardCharsets.UTF_8));
     }
 
-    /** 查询/截图用 GET，动作/销毁/续命用 POST；未知路径返回 null。 */
+    /** 查询/截图用 GET，动作/销毁/续命/策略同步用 POST；未知路径返回 null。 */
     private static String requiredMethod(String path) {
         switch (path) {
             case "/ping":
@@ -1660,12 +1735,10 @@ public final class VsCore {
             case "/wait_settle":
             case "/shortcuts":
             case "/ime/status":
+            case "/policy":
             case "/slots":
                 return "GET";
             case "/clipboard":
-                // GET 与 POST 都支持；route() 会按请求是否带 text 区分，或这里允许 GET/POST？
-                // Wait: requiredMethod returns single method string! Let's check actual method in handle!
-                // Wait: let's add a helper `isMethodAllowed(path, method)` or keep requiredMethod!
                 return "GET_OR_POST";
             case "/launch":
             case "/start_activity":
@@ -1674,6 +1747,7 @@ public final class VsCore {
             case "/touch":
             case "/ime/switch":
             case "/ime/restore":
+            case "/policy/sync":
             case "/slot/create":
             case "/slot/destroy":
             case "/slot/idle":
@@ -1683,12 +1757,32 @@ public final class VsCore {
         }
     }
 
-    // Override check in handle(): notice requiredMethod("/clipboard") returns "GET_OR_POST".
-    // Let's make sure handle() handles "GET_OR_POST" cleanly and /clipboard checks method!
-    // Wait: let's check line in handle():
-    // Wait: in handle() we wrote: if (!requiredMethod.equals(method)) -> so if requiredMethod is "GET_OR_POST",
-    // let's handle that cleanly right in handle()! Let's inspect our handle() above - we need to update it!
-    // Good thing we noticed that!
+    private static JSONObject syncPolicyEndpoint(JSONObject body) {
+        boolean allowlistMode = body != null && body.optBoolean("vscreen_allowlist_mode", false);
+        List<String> allowlist = readStringArray(body, "vscreen_allowlist");
+        List<String> extraProtected = readStringArray(body, "extra_protected");
+        List<String> extraBlocked = readStringArray(body, "extra_blocked");
+        ProtectedPackages.applyRuntimePolicy(allowlistMode, allowlist, extraProtected, extraBlocked);
+        return ProtectedPackages.exportPolicyJson(null);
+    }
+
+    private static List<String> readStringArray(JSONObject body, String key) {
+        List<String> out = new ArrayList<>();
+        if (body == null || key == null) {
+            return out;
+        }
+        JSONArray arr = body.optJSONArray(key);
+        if (arr == null) {
+            return out;
+        }
+        for (int i = 0; i < arr.length(); i++) {
+            String item = arr.optString(i, "").trim();
+            if (!item.isEmpty()) {
+                out.add(item);
+            }
+        }
+        return out;
+    }
 
     private static void touchActivity() {
         lastActivityAt = SystemClock.elapsedRealtime();
@@ -1724,6 +1818,10 @@ public final class VsCore {
         item.put("has_frame", hasFrame);
         item.put("frame_age_ms", hasFrame ? SystemClock.elapsedRealtime() - frameAt : -1);
         item.put("missing_display_flags", slot.missingFlags);
+        item.put("trusted_display", slot.trustedDisplay);
+        item.put("own_focus", slot.ownFocus);
+        item.put("degraded_fallback", slot.degradedFallback);
+        item.put("degraded_reason", slot.degradedReason);
         return item;
     }
 
@@ -1764,6 +1862,10 @@ public final class VsCore {
             result.put("has_frame", hasFrame);
             result.put("frame_age_ms", hasFrame ? SystemClock.elapsedRealtime() - frameAt : -1);
             result.put("missing_display_flags", slot.missingFlags);
+            result.put("trusted_display", slot.trustedDisplay);
+            result.put("own_focus", slot.ownFocus);
+            result.put("degraded_fallback", slot.degradedFallback);
+            result.put("degraded_reason", slot.degradedReason);
             result.put("display_paused", slot.displayPaused);
             result.put("idle_surface", slot.idleSurface);
             result.put("display_state", displayState(slot));
@@ -1776,6 +1878,10 @@ public final class VsCore {
             result.put("has_frame", false);
             result.put("frame_age_ms", -1);
             result.put("missing_display_flags", "");
+            result.put("trusted_display", false);
+            result.put("own_focus", false);
+            result.put("degraded_fallback", false);
+            result.put("degraded_reason", "");
             result.put("display_paused", false);
             result.put("idle_surface", false);
             result.put("display_state", "unknown");
@@ -2309,8 +2415,34 @@ public final class VsCore {
             blocked.put("component", component);
             return blocked;
         }
+        if (!ProtectedPackages.isVscreenAppAllowed(targetPkg)) {
+            JSONObject denied = error("vscreen_app_not_allowed");
+            denied.put("package", targetPkg);
+            denied.put("component", component);
+            denied.put("allowlist_mode", ProtectedPackages.isVscreenAllowlistMode(null));
+            denied.put("hint", "目标应用不在虚拟屏白名单内（或已被用户加入黑名单），请在 DroidHand 主界面调整应用管控策略");
+            return denied;
+        }
 
         boolean multipleTask = boolParam(body, uri, "multiple_task", false);
+        boolean forceRelaunch = boolParam(body, uri, "force_relaunch", false);
+        boolean allowMainConflict = boolParam(body, uri, "allow_main_conflict", false);
+        boolean restarted = false;
+        if (!allowMainConflict && isPackageActiveOnMainDisplay(targetPkg)) {
+            if (forceRelaunch) {
+                forceStopPackage(targetPkg);
+                restarted = true;
+            } else {
+                JSONObject conflict = error("app_active_on_main_display");
+                conflict.put("package", targetPkg);
+                conflict.put("component", component);
+                conflict.put("display_id", slot.displayId);
+                conflict.put("active_on_display", 0);
+                conflict.put("hint", "目标应用正在主屏前台运行，已拦截以防抢走用户窗口；请先在主屏切走该应用，或在用户开启自动重启授权后传 force_relaunch=true");
+                return conflict;
+            }
+        }
+
         Intent intent = new Intent(Intent.ACTION_MAIN);
         intent.addCategory(Intent.CATEGORY_LAUNCHER);
         intent.setComponent(ComponentName.unflattenFromString(component));
@@ -2328,13 +2460,14 @@ public final class VsCore {
                 bounced.put("method", lr.method);
                 bounced.put("exit", lr.exit);
                 bounced.put("output", trim(lr.output, 1200));
-                bounced.put("hint", "目标应用已路由到主屏(display 0)；可尝试 multiple_task=true");
+                bounced.put("hint", "目标应用已路由到主屏(display 0)；可尝试 multiple_task=true 或在用户授权后传 force_relaunch=true");
                 return bounced;
             }
         }
         JSONObject response = lr.ok ? ok() : error("launch_failed");
         response.put("display_id", slot.displayId);
         response.put("component", component);
+        response.put("restarted", restarted);
         response.put("method", lr.method);
         response.put("exit", lr.exit);
         response.put("output", trim(lr.output, 1200));
@@ -2344,6 +2477,12 @@ public final class VsCore {
     private static JSONObject startActivityEndpoint(JSONObject body, Uri uri) throws Exception {
         int requestedDisplay = resolveRequestedDisplayId(body, uri);
         int targetDisplayId = requestedDisplay >= 0 ? requestedDisplay : primaryDisplayId;
+        if (targetDisplayId == 0 && !boolParam(body, uri, "allow_display_zero", false)) {
+            JSONObject denied = error("main_display_input_forbidden");
+            denied.put("display_id", 0);
+            denied.put("hint", "VsCore 禁止默认向主屏(display 0)拉起 Activity，须显式传 allow_display_zero=true");
+            return denied;
+        }
         if (targetDisplayId > 0 && resolveSlot(targetDisplayId) == null) {
             return error("display_not_found");
         }
@@ -2354,6 +2493,8 @@ public final class VsCore {
         String pkg = param(body, uri, "package").trim();
         String mime = param(body, uri, "mime").trim();
         boolean multipleTask = boolParam(body, uri, "multiple_task", false);
+        boolean forceRelaunch = boolParam(body, uri, "force_relaunch", false);
+        boolean allowMainConflict = boolParam(body, uri, "allow_main_conflict", false);
 
         Uri parsedUri = null;
         if (!uriStr.isEmpty()) {
@@ -2502,10 +2643,49 @@ public final class VsCore {
         } catch (Throwable ignored) {
         }
 
+        if (targetDisplayId > 0 && !resolvedPkg.isEmpty()
+                && !ProtectedPackages.isVscreenAppAllowed(resolvedPkg)) {
+            JSONObject denied = error("vscreen_app_not_allowed");
+            denied.put("package", resolvedPkg);
+            denied.put("allowlist_mode", ProtectedPackages.isVscreenAllowlistMode(null));
+            denied.put("hint", "目标应用不在虚拟屏白名单内（或已被用户加入黑名单）");
+            return denied;
+        }
+        boolean restarted = false;
+        if (targetDisplayId > 0 && !resolvedPkg.isEmpty() && !allowMainConflict
+                && isPackageActiveOnMainDisplay(resolvedPkg)) {
+            if (forceRelaunch) {
+                forceStopPackage(resolvedPkg);
+                restarted = true;
+            } else {
+                JSONObject conflict = error("app_active_on_main_display");
+                conflict.put("package", resolvedPkg);
+                conflict.put("display_id", targetDisplayId);
+                conflict.put("active_on_display", 0);
+                conflict.put("hint", "目标应用正在主屏前台运行，已拦截以防抢走用户窗口；请先在主屏退出该应用，或在用户授权后传 force_relaunch=true");
+                return conflict;
+            }
+        }
+
         LaunchResult lr = launchIntentWithFallback(intent, targetDisplayId, componentStr, multipleTask);
+        if (lr.ok && targetDisplayId > 0 && !resolvedPkg.isEmpty()) {
+            int verifiedDisplay = verifyLaunchedDisplay(resolvedPkg, targetDisplayId);
+            if (verifiedDisplay == 0) {
+                JSONObject bounced = error("launched_on_wrong_display");
+                bounced.put("display_id", targetDisplayId);
+                bounced.put("actual_display_id", 0);
+                bounced.put("package", resolvedPkg);
+                bounced.put("method", lr.method);
+                bounced.put("exit", lr.exit);
+                bounced.put("output", trim(lr.output, 1200));
+                bounced.put("hint", "目标 Intent 被系统回弹到了主屏(display 0)；可尝试 multiple_task=true 或在用户授权后传 force_relaunch=true");
+                return bounced;
+            }
+        }
         JSONObject res = lr.ok ? ok() : error("start_activity_failed");
         res.put("display_id", targetDisplayId);
         res.put("package", resolvedPkg);
+        res.put("restarted", restarted);
         res.put("method", lr.method);
         res.put("exit", lr.exit);
         res.put("output", trim(lr.output, 1200));
@@ -2652,6 +2832,62 @@ public final class VsCore {
         targetMethod.setAccessible(true);
         Object res = targetMethod.invoke(am, args);
         return res instanceof Number ? ((Number) res).intValue() : -1;
+    }
+
+    /**
+     * 检查目标包是否正在主屏（Display #0）前台处于 Resumed / Focused 状态，
+     * 防止在虚拟屏拉起同一 App 时把用户主屏正在用的页面偷偷拽走或回弹污染主屏。
+     */
+    private static boolean isPackageActiveOnMainDisplay(String targetPkg) {
+        if (targetPkg == null || targetPkg.isEmpty()) {
+            return false;
+        }
+        try {
+            ExecResult dump = exec(2500L, "/system/bin/dumpsys", "activity", "activities");
+            if (dump.exit != 0 || dump.output.isEmpty()) {
+                return false;
+            }
+            int currentDisplay = -1;
+            String needle = targetPkg + "/";
+            for (String rawLine : dump.output.split("\\r?\\n")) {
+                String trimmed = rawLine.trim();
+                Matcher m = DISPLAY_HEADER_PATTERN.matcher(trimmed);
+                if (m.find()) {
+                    try {
+                        currentDisplay = Integer.parseInt(m.group(1));
+                    } catch (NumberFormatException ignored) {
+                        currentDisplay = -1;
+                    }
+                    continue;
+                }
+                if (currentDisplay != 0 || !trimmed.contains(needle)) {
+                    continue;
+                }
+                if (trimmed.contains("ResumedActivity")
+                        || trimmed.contains("topResumedActivity")
+                        || trimmed.contains("mResumedActivity")
+                        || trimmed.contains("mFocusedApp")) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static void forceStopPackage(String targetPkg) {
+        if (targetPkg == null || targetPkg.isEmpty()
+                || !targetPkg.matches("[A-Za-z0-9_.]+")
+                || ProtectedPackages.isBlockedOrProtected(targetPkg)) {
+            return;
+        }
+        try {
+            exec(3000L, "/system/bin/am", "force-stop", targetPkg);
+            Thread.sleep(200L);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Throwable ignored) {
+        }
     }
 
     /**
@@ -3098,11 +3334,20 @@ public final class VsCore {
             action = param(body, uri, "command").toLowerCase(Locale.ROOT);
         }
 
-        // key / text 显式传 display_id=0 时允许注入主屏，其余动作必须命中有效虚拟屏槽位
-        boolean allowDisplayZero = "key".equals(action) || "text".equals(action);
+        // 仅当调用方显式传 allow_display_zero=true 且动作为 key/text 时才允许注入 display 0，
+        // 其余任何 display_id=0 请求一律硬拦截，防止虚拟屏输入意外漏回主屏。
+        boolean allowDisplayZero = ("key".equals(action) || "text".equals(action))
+                && boolParam(body, uri, "allow_display_zero", false);
         int targetDisplayId;
         DisplaySlot slot = null;
-        if (allowDisplayZero && requestedDisplay == 0) {
+        if (requestedDisplay == 0) {
+            if (!allowDisplayZero) {
+                JSONObject denied = error("main_display_input_forbidden");
+                denied.put("display_id", 0);
+                denied.put("action", action);
+                denied.put("hint", "VsCore 默认锁死在虚拟屏；仅显式携带 allow_display_zero=true 的 key/text 允许注入主屏");
+                return denied;
+            }
             targetDisplayId = 0;
         } else {
             slot = resolveSlot(requestedDisplay);

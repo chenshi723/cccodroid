@@ -57,7 +57,7 @@ import java.util.concurrent.TimeUnit;
 public final class HttpServer {
 
     private static final String TAG = "DroidHand";
-    public static final String VERSION = "1.3.0";
+    public static final String VERSION = "1.3.2";
     private static final int MAX_BODY = 2 * 1024 * 1024;
     private static final int SHARE_MAX_BODY = 48 * 1024 * 1024;
     private static final int MAX_LINE = 16 * 1024;
@@ -519,7 +519,8 @@ public final class HttpServer {
                 || "content-length".equals(name)
                 || "transfer-encoding".equals(name)
                 || "x-droidhand-token".equals(name)
-                || "x-droidhand-vscreen".equals(name);
+                || "x-droidhand-vscreen".equals(name)
+                || "x-droidhand-lease".equals(name);
     }
 
     private static boolean hasSecFetchHeader(Map<String, String> headers) {
@@ -557,6 +558,18 @@ public final class HttpServer {
                           JSONObject body, OutputStream out, boolean keepAlive,
                           boolean[] responseStarted) throws Exception {
         try {
+            if (isLeaseControlledWriteRoute(path)) {
+                if (SafetyPolicy.isKillSwitchActive()) {
+                    JSONObject err = Json.error("kill_switch_active");
+                    return sendJson(out, statusForResponse(err), err, responseStarted, keepAlive);
+                }
+                JSONObject leaseErr = SafetyPolicy.checkControlLease(
+                        context, readLeaseToken(headers, body, uri));
+                if (leaseErr != null) {
+                    return sendJson(out, statusForResponse(leaseErr), leaseErr,
+                            responseStarted, keepAlive);
+                }
+            }
             JSONObject res;
             switch (path) {
                 case "/health":
@@ -608,6 +621,9 @@ public final class HttpServer {
                     return sendJson(out, statusForResponse(res), res, responseStarted, keepAlive);
                 case "/screen/swipe":
                     res = screenSwipe(uri, body);
+                    return sendJson(out, statusForResponse(res), res, responseStarted, keepAlive);
+                case "/screen/scroll":
+                    res = screenScroll(uri, body);
                     return sendJson(out, statusForResponse(res), res, responseStarted, keepAlive);
                 case "/screen/pinch":
                     res = screenPinch(uri, body);
@@ -669,6 +685,18 @@ public final class HttpServer {
                 case "/ime/restore":
                     res = imeRestore();
                     return sendJson(out, statusForResponse(res), res, responseStarted, keepAlive);
+                case "/policy":
+                    res = policyStatus();
+                    return sendJson(out, statusForResponse(res), res, responseStarted, keepAlive);
+                case "/lease/status":
+                    res = SafetyPolicy.leaseStatusJson(context);
+                    return sendJson(out, statusForResponse(res), res, responseStarted, keepAlive);
+                case "/lease/acquire":
+                    res = leaseAcquire(uri, body);
+                    return sendJson(out, statusForResponse(res), res, responseStarted, keepAlive);
+                case "/lease/release":
+                    res = leaseRelease(headers, uri, body);
+                    return sendJson(out, statusForResponse(res), res, responseStarted, keepAlive);
                 default:
                     sendNotFound(out, path, responseStarted, false);
                     return false;
@@ -703,6 +731,7 @@ public final class HttpServer {
                 .put("POST /screen/input")
                 .put("POST /screen/blind_input")
                 .put("POST /screen/swipe")
+                .put("POST /screen/scroll")
                 .put("POST /screen/pinch")
                 .put("POST /screen/drag")
                 .put("POST /screen/key")
@@ -722,7 +751,11 @@ public final class HttpServer {
                 .put("POST /vscreen/slot/destroy")
                 .put("POST /vscreen/slot/idle")
                 .put("GET /ime/status")
-                .put("POST /ime/restore"));
+                .put("POST /ime/restore")
+                .put("GET /policy")
+                .put("GET /lease/status")
+                .put("POST /lease/acquire")
+                .put("POST /lease/release"));
         sendJson(out, 404, error, responseStarted, keepAlive);
     }
 
@@ -778,6 +811,9 @@ public final class HttpServer {
             case "forbidden_path":
             case "forbidden_symlink":
             case "redacted_notification_blocked":
+            case "kill_switch_unlock_forbidden":
+            case "vscreen_app_not_allowed":
+            case "main_display_input_forbidden":
                 return 403;
             case "not_found":
             case "display_not_found":
@@ -794,7 +830,15 @@ public final class HttpServer {
                 return 408;
             case "stale_element_ref":
             case "no_cached_snapshot":
+            case "foreground_package_changed":
             case "slot_limit_reached":
+            case "app_active_on_main_display":
+            case "relaunch_approval_required":
+            case "launched_on_wrong_display":
+            case "control_lease_required":
+            case "control_lease_expired":
+            case "control_lease_revoked":
+            case "control_lease_mismatch":
                 return 409;
             case "notification_expired":
                 return 410;
@@ -839,6 +883,8 @@ public final class HttpServer {
             case "/vscreen/status":
             case "/vscreen/slots":
             case "/ime/status":
+            case "/policy":
+            case "/lease/status":
                 return "GET";
             case "/screen/wait":
             case "/kill_switch":
@@ -852,6 +898,7 @@ public final class HttpServer {
             case "/screen/input":
             case "/screen/blind_input":
             case "/screen/swipe":
+            case "/screen/scroll":
             case "/screen/pinch":
             case "/screen/drag":
             case "/screen/key":
@@ -866,6 +913,8 @@ public final class HttpServer {
             case "/vscreen/slot/destroy":
             case "/vscreen/slot/idle":
             case "/ime/restore":
+            case "/lease/acquire":
+            case "/lease/release":
                 return "POST";
             default:
                 return null;
@@ -886,6 +935,11 @@ public final class HttpServer {
         result.put("vscreen", true);
         result.put("vscreen_registered", VscreenManager.meta(context) != null);
         result.put("kill_switch", SafetyPolicy.isKillSwitchActive());
+        result.put("vscreen_allowlist_mode", ProtectedPackages.isVscreenAllowlistMode(context));
+        result.put("auto_approve_relaunch", SafetyPolicy.isAutoApproveRelaunch(context));
+        result.put("control_lease_required", SafetyPolicy.isControlLeaseRequired(context));
+        result.put("control_lease_active",
+                SafetyPolicy.leaseStatusJson(context).optBoolean("active", false));
         result.put("ime_connected", DroidHandImeService.isConnected());
         result.put("notifications_connected", DroidNotificationListener.isConnected());
         result.put("port", port);
@@ -946,6 +1000,9 @@ public final class HttpServer {
             return blockedPackageError(query);
         }
         int display = intParam(body, uri, "display", 0, 0, Integer.MAX_VALUE);
+        boolean multipleTask = boolParam(body, uri, "multiple_task", false);
+        boolean forceRelaunch = boolParam(body, uri, "force_relaunch", false);
+        boolean allowMainConflict = boolParam(body, uri, "allow_main_conflict", false);
         int waitMs = readWaitMs(body, uri);
         String observeMode = readObserveMode(body, uri);
         boolean norm = boolParam(body, uri, "norm", false);
@@ -989,11 +1046,27 @@ public final class HttpServer {
                 result = resolved;
             } else {
                 String component = resolved.optString("component", "");
+                String targetPkg = resolvedPkg;
                 if (!component.isEmpty()) {
                     ComponentName cn = ComponentName.unflattenFromString(component);
                     String compPkg = cn != null ? cn.getPackageName() : "";
                     if (ProtectedPackages.isBlockedOrProtected(context, compPkg)) {
                         return blockedPackageError(compPkg);
+                    }
+                    if (!compPkg.isEmpty()) {
+                        targetPkg = compPkg;
+                    }
+                }
+                if (!targetPkg.isEmpty() && !ProtectedPackages.isVscreenAppAllowed(context, targetPkg)) {
+                    return vscreenAppNotAllowedError(targetPkg);
+                }
+                if (!targetPkg.isEmpty() && !allowMainConflict
+                        && service.isPackageOnMainDisplay(targetPkg)) {
+                    if (!forceRelaunch) {
+                        return mainDisplayConflictError(targetPkg, display, false);
+                    }
+                    if (!SafetyPolicy.isAutoApproveRelaunch(context)) {
+                        return mainDisplayConflictError(targetPkg, display, true);
                     }
                 }
                 if (component.isEmpty()) {
@@ -1002,8 +1075,17 @@ public final class HttpServer {
                     error.put("label", resolved.optString("label"));
                     result = error;
                 } else {
-                    JSONObject launched = VscreenManager.launch(context, display, component);
+                    boolean effectiveForceRelaunch = forceRelaunch
+                            && SafetyPolicy.isAutoApproveRelaunch(context);
+                    JSONObject launched = VscreenManager.launch(
+                            context, display, component, multipleTask,
+                            effectiveForceRelaunch, allowMainConflict);
                     if (!launched.optBoolean("ok")) {
+                        if ("app_active_on_main_display".equals(launched.optString("error"))
+                                && forceRelaunch && !effectiveForceRelaunch) {
+                            launched.put("error", "relaunch_approval_required");
+                            launched.put("hint", "目标应用正在主屏前台运行，当前未开启「主屏冲突自动重启授权」；请让用户在 DroidHand 主界面授权，或先在主屏切走该应用");
+                        }
                         launched.put("package", resolvedPkg);
                         launched.put("label", resolved.optString("label"));
                         launched.put("display", display);
@@ -1014,6 +1096,9 @@ public final class HttpServer {
                         result.put("label", resolved.optString("label"));
                         result.put("component", component);
                         result.put("display", display);
+                        if (launched.optBoolean("restarted", false)) {
+                            result.put("restarted", true);
+                        }
                         result.put("core", launched);
                     }
                 }
@@ -1063,6 +1148,15 @@ public final class HttpServer {
             return mismatch;
         }
         DroidAccessibilityService service = DroidAccessibilityService.getInstance();
+        if (display > 0 && !pkg.isEmpty()) {
+            if (!ProtectedPackages.isVscreenAppAllowed(context, pkg)) {
+                return vscreenAppNotAllowedError(pkg);
+            }
+            boolean allowMainConflict = boolParam(body, uri, "allow_main_conflict", false);
+            if (!allowMainConflict && service != null && service.isPackageOnMainDisplay(pkg)) {
+                return mainDisplayConflictError(pkg, display, false);
+            }
+        }
         long preRev = SnapshotCache.currentRev(display);
         String prePkg = currentSnapshotPackage(display);
         long preFrameSeq = (display > 0 && wantsObserve(observeMode) && waitMs <= 0)
@@ -1192,6 +1286,31 @@ public final class HttpServer {
         }
         error.put("hint", "目标应用属于受保护/宿主屏蔽列表，禁止自动拉起或操控");
         return error;
+    }
+
+    private JSONObject vscreenAppNotAllowedError(String pkg) throws JSONException {
+        JSONObject error = Json.error("vscreen_app_not_allowed");
+        if (pkg != null && !pkg.isEmpty()) {
+            error.put("package", pkg);
+        }
+        error.put("allowlist_mode", ProtectedPackages.isVscreenAllowlistMode(context));
+        error.put("hint", "目标应用不在虚拟屏白名单内（或已被用户加入黑名单），请在 DroidHand 主界面调整应用管控策略");
+        return error;
+    }
+
+    private static JSONObject mainDisplayConflictError(String pkg, int display,
+                                                       boolean needApproval) throws JSONException {
+        JSONObject err = Json.error(needApproval
+                ? "relaunch_approval_required" : "app_active_on_main_display");
+        if (pkg != null && !pkg.isEmpty()) {
+            err.put("package", pkg);
+        }
+        err.put("display", display);
+        err.put("active_on_display", 0);
+        err.put("hint", needApproval
+                ? "目标应用正在主屏前台运行，当前未开启「主屏冲突自动重启授权」；请让用户在 DroidHand 主界面授权，或先在主屏切走该应用"
+                : "目标应用正在主屏前台运行，已拦截以防抢走用户窗口；请先在主屏切走该应用，或在用户授权后传 force_relaunch=true");
+        return err;
     }
 
     private JSONObject checkDisplayMismatch(int display) throws JSONException {
@@ -1344,6 +1463,7 @@ public final class HttpServer {
         String ref = param(body, uri, "ref").trim();
         long expectedRev = longParam(body, uri, "rev", 0L);
         String expectedSig = param(body, uri, "sig").trim();
+        String expectedPkg = param(body, uri, "expected_package").trim();
         String anchor = param(body, uri, "anchor").trim().toLowerCase(Locale.ROOT);
         if (!DroidAccessibilityService.isValidAnchor(anchor)) {
             throw new InvalidParameterException("anchor");
@@ -1393,6 +1513,9 @@ public final class HttpServer {
                 return Json.error("password_field_refused");
             }
             resolvedEntry = resolved.entry;
+            if (expectedPkg.isEmpty()) {
+                expectedPkg = resolved.targetPackage();
+            }
             int[] pt = DroidAccessibilityService.resolveAnchorPoint(
                     resolved.entry.bounds, anchor, screenDims[0], screenDims[1]);
             x = pt[0];
@@ -1406,7 +1529,13 @@ public final class HttpServer {
             if (x < 0 || y < 0) {
                 return Json.error("invalid_coordinates");
             }
+            if (expectedPkg.isEmpty() && expectedRev > 0L) {
+                expectedPkg = SnapshotCache.packageForRev(display, expectedRev);
+            }
         } else {
+            if (expectedPkg.isEmpty() && expectedRev > 0L) {
+                expectedPkg = SnapshotCache.packageForRev(display, expectedRev);
+            }
             textQuery = param(body, uri, "text");
             descQuery = param(body, uri, "desc");
             query = !textQuery.isEmpty() ? textQuery : descQuery;
@@ -1420,6 +1549,12 @@ public final class HttpServer {
 
         JSONObject result;
         if (hasCoordinates) {
+            if (!expectedPkg.isEmpty()) {
+                JSONObject fgGuard = service.checkForegroundPackage(display, expectedPkg, x, y);
+                if (fgGuard != null) {
+                    return fgGuard;
+                }
+            }
             JSONObject safety = service.checkActionSafety(display, x, y);
             if (safety != null) {
                 return safety;
@@ -1476,6 +1611,12 @@ public final class HttpServer {
             return attachObserve(service, display, observeMode, norm, result,
                     true, preRev, prePkg, false, preFrameSeq);
         } else {
+            if (!expectedPkg.isEmpty()) {
+                JSONObject fgGuard = service.checkForegroundPackage(display, expectedPkg, -1, -1);
+                if (fgGuard != null) {
+                    return fgGuard;
+                }
+            }
             JSONObject safety = service.checkActionSafety(display, -1, -1);
             if (safety != null) {
                 return safety;
@@ -1583,6 +1724,17 @@ public final class HttpServer {
         int y = target.y;
         boolean hasCoordinates = x >= 0 && y >= 0;
         boolean tapWanted = hasCoordinates && boolParam(body, uri, "tap", true);
+        String expectedPkg = param(body, uri, "expected_package").trim();
+        if (expectedPkg.isEmpty() && !target.expectedPackage.isEmpty()) {
+            expectedPkg = target.expectedPackage;
+        }
+        if (!expectedPkg.isEmpty()) {
+            JSONObject fgGuard = service.checkForegroundPackage(
+                    display, expectedPkg, hasCoordinates ? x : -1, hasCoordinates ? y : -1);
+            if (fgGuard != null) {
+                return fgGuard;
+            }
+        }
         if (hasCoordinates) {
             JSONObject pwSafety = service.checkPasswordSafety(display, x, y, packageFilter, raw);
             if (pwSafety != null) {
@@ -1622,8 +1774,9 @@ public final class HttpServer {
 
         boolean clear = boolParam(body, uri, "clear", false);
         boolean submit = boolParam(body, uri, "submit", false);
-        boolean imeLease = boolParam(body, uri, "ime_lease", true);
-        boolean restoreClipboard = boolParam(body, uri, "restore_clipboard", false);
+        // 虚拟屏(display > 0)默认不切全局 IME（防止抢占用户主屏键盘），除非显式传 ime_lease=true。
+        boolean imeLease = boolParam(body, uri, "ime_lease", display == 0);
+        boolean restoreClipboard = boolParam(body, uri, "restore_clipboard", true);
         String observeMode = readObserveMode(body, uri);
 
         JSONObject result;
@@ -1664,13 +1817,16 @@ public final class HttpServer {
         final int y;
         final Rect bounds;
         final String desc;
+        final String expectedPackage;
         final JSONObject error;
 
-        TargetCoords(int x, int y, Rect bounds, String desc, JSONObject error) {
+        TargetCoords(int x, int y, Rect bounds, String desc, String expectedPackage,
+                     JSONObject error) {
             this.x = x;
             this.y = y;
             this.bounds = bounds;
             this.desc = desc == null ? "" : desc;
+            this.expectedPackage = expectedPackage == null ? "" : expectedPackage;
             this.error = error;
         }
     }
@@ -1679,33 +1835,37 @@ public final class HttpServer {
                                             DroidAccessibilityService service, int display,
                                             String ref, boolean norm, long preRev, String prePkg)
             throws Exception {
+        long expectedRev = longParam(body, uri, "rev", 0L);
         if (!ref.isEmpty()) {
             SnapshotCache.ResolvedRef resolved = service.resolveElementRef(
-                    display, ref, longParam(body, uri, "rev", 0L), param(body, uri, "sig").trim());
+                    display, ref, expectedRev, param(body, uri, "sig").trim());
             if (!resolved.ok) {
                 String obsMode = "stale_element_ref".equals(resolved.error)
                         && "none".equals(readObserveMode(body, uri))
                         ? "auto" : readObserveMode(body, uri);
-                return new TargetCoords(-1, -1, null, "",
+                return new TargetCoords(-1, -1, null, "", "",
                         attachObserve(service, display, obsMode, norm, resolved.toErrorJson(),
                                 false, preRev, prePkg));
             }
             if (resolved.entry.password) {
-                return new TargetCoords(-1, -1, null, "", Json.error("password_field_refused"));
+                return new TargetCoords(-1, -1, null, "", "",
+                        Json.error("password_field_refused"));
             }
             return new TargetCoords(resolved.entry.centerX, resolved.entry.centerY,
-                    resolved.entry.bounds, resolved.entry.label, null);
+                    resolved.entry.bounds, resolved.entry.label, resolved.targetPackage(), null);
         }
+        String revPkg = expectedRev > 0L ? SnapshotCache.packageForRev(display, expectedRev) : "";
         if (body.has("x") || uri.getQueryParameter("x") != null) {
             int[] screenDims = WindowCollector.screenSize(context, display);
             int x = resolveCoord(intParam(body, uri, "x", -1), norm, screenDims[0]);
             int y = resolveCoord(intParam(body, uri, "y", -1), norm, screenDims[1]);
             if (x < 0 || y < 0) {
-                return new TargetCoords(-1, -1, null, "", Json.error("invalid_coordinates"));
+                return new TargetCoords(-1, -1, null, "", "",
+                        Json.error("invalid_coordinates"));
             }
-            return new TargetCoords(x, y, null, "", null);
+            return new TargetCoords(x, y, null, "", revPkg, null);
         }
-        return new TargetCoords(-1, -1, null, "", null);
+        return new TargetCoords(-1, -1, null, "", revPkg, null);
     }
 
     private JSONObject screenBlindInput(Uri uri, JSONObject body) throws Exception {
@@ -1744,9 +1904,11 @@ public final class HttpServer {
         int y = -1;
         Rect targetBounds = null;
         String targetDesc = "";
+        String expectedPkg = param(body, uri, "expected_package").trim();
+        long expectedRev = longParam(body, uri, "rev", 0L);
         if (!ref.isEmpty()) {
             SnapshotCache.ResolvedRef resolved = service.resolveElementRef(
-                    display, ref, longParam(body, uri, "rev", 0L), param(body, uri, "sig").trim());
+                    display, ref, expectedRev, param(body, uri, "sig").trim());
             if (!resolved.ok) {
                 String obsMode = "stale_element_ref".equals(resolved.error)
                         && "none".equals(observeMode) ? "auto" : observeMode;
@@ -1760,18 +1922,33 @@ public final class HttpServer {
             y = resolved.entry.centerY;
             targetBounds = resolved.entry.bounds;
             targetDesc = resolved.entry.label;
-        } else if (body.has("x") || uri.getQueryParameter("x") != null) {
-            int[] screenDims = WindowCollector.screenSize(context, display);
-            x = resolveCoord(intParam(body, uri, "x", -1), norm, screenDims[0]);
-            y = resolveCoord(intParam(body, uri, "y", -1), norm, screenDims[1]);
-            if (x < 0 || y < 0) {
-                return Json.error("invalid_coordinates");
+            if (expectedPkg.isEmpty()) {
+                expectedPkg = resolved.targetPackage();
+            }
+        } else {
+            if (expectedPkg.isEmpty() && expectedRev > 0L) {
+                expectedPkg = SnapshotCache.packageForRev(display, expectedRev);
+            }
+            if (body.has("x") || uri.getQueryParameter("x") != null) {
+                int[] screenDims = WindowCollector.screenSize(context, display);
+                x = resolveCoord(intParam(body, uri, "x", -1), norm, screenDims[0]);
+                y = resolveCoord(intParam(body, uri, "y", -1), norm, screenDims[1]);
+                if (x < 0 || y < 0) {
+                    return Json.error("invalid_coordinates");
+                }
             }
         }
         boolean tapWanted = (x >= 0 && y >= 0) && boolParam(body, uri, "tap", true);
         boolean submit = boolParam(body, uri, "submit", false);
-        boolean restoreClipboard = boolParam(body, uri, "restore_clipboard", false);
+        boolean restoreClipboard = boolParam(body, uri, "restore_clipboard", true);
 
+        if (!expectedPkg.isEmpty()) {
+            JSONObject fgGuard = service.checkForegroundPackage(
+                    display, expectedPkg, (x >= 0 && y >= 0) ? x : -1, (x >= 0 && y >= 0) ? y : -1);
+            if (fgGuard != null) {
+                return fgGuard;
+            }
+        }
         JSONObject safety = service.checkActionSafety(
                 display, tapWanted ? x : -1, tapWanted ? y : -1);
         if (safety != null) {
@@ -1847,6 +2024,17 @@ public final class HttpServer {
         float ctrlY = hasCtrlPt
                 ? resolveCoord(intParam(body, uri, "cy", 0), norm, screenDims[1]) : 0f;
 
+        String expectedPkg = param(body, uri, "expected_package").trim();
+        long expectedRev = longParam(body, uri, "rev", 0L);
+        if (expectedPkg.isEmpty() && expectedRev > 0L) {
+            expectedPkg = SnapshotCache.packageForRev(display, expectedRev);
+        }
+        if (!expectedPkg.isEmpty()) {
+            JSONObject fgGuard = service.checkForegroundPackage(display, expectedPkg, x1, y1);
+            if (fgGuard != null) {
+                return fgGuard;
+            }
+        }
         JSONObject safety1 = service.checkActionSafety(display, x1, y1);
         if (safety1 != null) {
             return safety1;
@@ -1890,6 +2078,137 @@ public final class HttpServer {
             result.put("display", display);
         } else {
             result = service.swipe(x1, y1, x2, y2, duration, curve, hasCtrlPt, ctrlX, ctrlY);
+        }
+        sleepWait(result, waitMs);
+        return attachObserve(service, display, observeMode, norm, result,
+                true, preRev, prePkg, false, preFrameSeq);
+    }
+
+    private JSONObject screenScroll(Uri uri, JSONObject body) throws Exception {
+        if (SafetyPolicy.isKillSwitchActive()) {
+            return Json.error("kill_switch_active");
+        }
+        int display = intParam(body, uri, "display", 0, 0, Integer.MAX_VALUE);
+        boolean norm = boolParam(body, uri, "norm", false);
+        int waitMs = readWaitMs(body, uri);
+        String observeMode = readObserveMode(body, uri);
+        String policy = readPolicy(body, uri);
+        boolean dryRun = boolParam(body, uri, "dry_run", false);
+        String confirmToken = param(body, uri, "confirm_token").trim();
+
+        String rawDirection = param(body, uri, "direction").trim().toLowerCase(Locale.ROOT);
+        if (!DroidAccessibilityService.isValidScrollDirection(rawDirection)) {
+            throw new InvalidParameterException("direction");
+        }
+        String direction = rawDirection.isEmpty() ? "down" : rawDirection;
+        float distance = floatParam(body, uri, "distance", 0.65f);
+        int rawDuration = intParam(body, uri, "duration", 280, 0, Integer.MAX_VALUE);
+        int duration = Math.max(80, Math.min(rawDuration, 2000));
+
+        JSONObject mismatch = checkDisplayMismatch(display);
+        if (mismatch != null) {
+            return mismatch;
+        }
+        DroidAccessibilityService service = DroidAccessibilityService.getInstance();
+        if (service == null) {
+            return noService();
+        }
+
+        long preRev = SnapshotCache.currentRev(display);
+        String prePkg = currentSnapshotPackage(display);
+        String ref = param(body, uri, "ref").trim();
+        String sig = param(body, uri, "sig").trim();
+        long expectedRev = longParam(body, uri, "rev", 0L);
+        String expectedPkg = param(body, uri, "expected_package").trim();
+        SnapshotCache.SnapshotEntry refEntry = null;
+        if (!ref.isEmpty()) {
+            SnapshotCache.ResolvedRef resolved =
+                    service.resolveElementRef(display, ref, expectedRev, sig);
+            if (!resolved.ok) {
+                String obsMode = "stale_element_ref".equals(resolved.error)
+                        && "none".equals(observeMode) ? "auto" : observeMode;
+                return attachObserve(service, display, obsMode, norm, resolved.toErrorJson(),
+                        false, preRev, prePkg);
+            }
+            refEntry = resolved.entry;
+            if (expectedPkg.isEmpty()) {
+                expectedPkg = resolved.targetPackage();
+            }
+        } else if (expectedPkg.isEmpty() && expectedRev > 0L) {
+            expectedPkg = SnapshotCache.packageForRev(display, expectedRev);
+        }
+
+        int[] screenDims = WindowCollector.screenSize(context, display);
+        boolean vertical = "down".equals(direction) || "up".equals(direction);
+        SnapshotCache.SnapshotEntry container = SnapshotCache.findScrollContainer(
+                display, refEntry, vertical, screenDims[0], screenDims[1]);
+        Rect containerBounds = container != null
+                ? container.bounds : (refEntry != null ? refEntry.bounds : null);
+        int[] swipe = DroidAccessibilityService.computeScrollSwipe(
+                containerBounds, direction, distance, screenDims[0], screenDims[1]);
+        int x1 = swipe[0];
+        int y1 = swipe[1];
+        int x2 = swipe[2];
+        int y2 = swipe[3];
+
+        if (!expectedPkg.isEmpty()) {
+            JSONObject fgGuard = service.checkForegroundPackage(display, expectedPkg, x1, y1);
+            if (fgGuard != null) {
+                return fgGuard;
+            }
+        }
+        JSONObject safety1 = service.checkActionSafety(display, x1, y1);
+        if (safety1 != null) {
+            return safety1;
+        }
+        JSONObject safety2 = service.checkActionSafety(display, x2, y2);
+        if (safety2 != null) {
+            return safety2;
+        }
+
+        Rect actionRect = new Rect(Math.min(x1, x2), Math.min(y1, y2),
+                Math.max(x1, x2), Math.max(y1, y2));
+        String targetDesc = container != null
+                ? container.label : (refEntry != null ? refEntry.label : "");
+        JSONObject l2Gate = checkL2Gate(service, display, "scroll", targetDesc, actionRect,
+                policy, dryRun, confirmToken);
+        if (l2Gate != null) {
+            return l2Gate;
+        }
+
+        if (display > 0) {
+            VscreenManager.touch(context);
+        }
+        long preFrameSeq = (display > 0 && wantsObserve(observeMode) && waitMs <= 0)
+                ? VscreenManager.currentFrameSeq(context, display) : 0L;
+
+        JSONObject result;
+        if (display > 0) {
+            JSONObject payload = new JSONObject();
+            payload.put("action", "swipe");
+            payload.put("x1", x1);
+            payload.put("y1", y1);
+            payload.put("x2", x2);
+            payload.put("y2", y2);
+            payload.put("duration", duration);
+            result = VscreenManager.input(context, display, payload);
+            result.put("display", display);
+        } else {
+            result = service.swipe(x1, y1, x2, y2, duration, 0f, false, 0f, 0f);
+        }
+        if (result != null && result.optBoolean("ok", false)) {
+            result.put("action", "scroll");
+            result.put("direction", direction);
+            if (refEntry != null) {
+                result.put("ref", refEntry.ref);
+            }
+            if (container != null) {
+                result.put("container_ref", container.ref);
+            }
+            result.put("container_bounds", new JSONArray()
+                    .put(swipe[4]).put(swipe[5]).put(swipe[6]).put(swipe[7]));
+            result.put("from", new JSONArray().put(x1).put(y1));
+            result.put("to", new JSONArray().put(x2).put(y2));
         }
         sleepWait(result, waitMs);
         return attachObserve(service, display, observeMode, norm, result,
@@ -1949,6 +2268,17 @@ public final class HttpServer {
         float angle = floatParam(body, uri, "angle", 0f);
         long duration = Math.max(80L, Math.min(longParam(body, uri, "duration", 300L), 3000L));
 
+        String expectedPkg = param(body, uri, "expected_package").trim();
+        long expectedRev = longParam(body, uri, "rev", 0L);
+        if (expectedPkg.isEmpty() && expectedRev > 0L) {
+            expectedPkg = SnapshotCache.packageForRev(display, expectedRev);
+        }
+        if (!expectedPkg.isEmpty()) {
+            JSONObject fgGuard = service.checkForegroundPackage(display, expectedPkg, cx, cy);
+            if (fgGuard != null) {
+                return fgGuard;
+            }
+        }
         JSONObject safety = service.checkActionSafety(display, cx, cy);
         if (safety != null) {
             return safety;
@@ -2016,6 +2346,17 @@ public final class HttpServer {
         long dwellEnd = longParam(body, uri, "dwell_end", 150L);
         long duration = longParam(body, uri, "duration", 500L);
 
+        String expectedPkg = param(body, uri, "expected_package").trim();
+        long expectedRev = longParam(body, uri, "rev", 0L);
+        if (expectedPkg.isEmpty() && expectedRev > 0L) {
+            expectedPkg = SnapshotCache.packageForRev(display, expectedRev);
+        }
+        if (!expectedPkg.isEmpty()) {
+            JSONObject fgGuard = service.checkForegroundPackage(display, expectedPkg, x1, y1);
+            if (fgGuard != null) {
+                return fgGuard;
+            }
+        }
         JSONObject safety1 = service.checkActionSafety(display, x1, y1);
         if (safety1 != null) {
             return safety1;
@@ -2818,14 +3159,33 @@ public final class HttpServer {
     // 急停开关与通知监听
     // ------------------------------------------------------------------
 
+    /**
+     * 急停开关安全边界：
+     * - HTTP 远程调用仅允许查询状态（GET）或激活急停（POST active=true）；
+     * - 严禁远程关闭或 toggle 解除已开启的急停，解除必须由用户在手机通知栏或 DroidHand App 内手动操作。
+     */
     private JSONObject killSwitch(String method, Uri uri, JSONObject body) throws JSONException {
         if ("POST".equals(method)) {
             boolean hasActive = (body != null && body.has("active") && !body.isNull("active"))
                     || uri.getQueryParameter("active") != null;
+            boolean wantToggle = boolParam(body, uri, "toggle", false);
             if (hasActive) {
-                SafetyPolicy.setKillSwitchActive(boolParam(body, uri, "active", true));
-            } else if (boolParam(body, uri, "toggle", false)) {
-                SafetyPolicy.toggleKillSwitch();
+                boolean requested = boolParam(body, uri, "active", true);
+                if (!requested) {
+                    JSONObject err = Json.error("kill_switch_unlock_forbidden");
+                    err.put("active", SafetyPolicy.isKillSwitchActive());
+                    err.put("hint", "安全限制：不允许通过 HTTP/MCP 远程关闭急停开关，请在手机通知栏或 DroidHand 主界面手动恢复");
+                    return err;
+                }
+                SafetyPolicy.setKillSwitchActive(true);
+            } else if (wantToggle) {
+                if (SafetyPolicy.isKillSwitchActive()) {
+                    JSONObject err = Json.error("kill_switch_unlock_forbidden");
+                    err.put("active", true);
+                    err.put("hint", "安全限制：急停已开启，禁止远程 toggle 解锁，请在手机端手动恢复");
+                    return err;
+                }
+                SafetyPolicy.setKillSwitchActive(true);
             } else {
                 SafetyPolicy.setKillSwitchActive(true);
             }
@@ -2833,6 +3193,7 @@ public final class HttpServer {
         }
         JSONObject res = Json.ok();
         res.put("active", SafetyPolicy.isKillSwitchActive());
+        res.put("remote_unlock_allowed", false);
         return res;
     }
 
@@ -2957,15 +3318,30 @@ public final class HttpServer {
             }
         }
         boolean homeSent = false;
+        boolean homeSkippedDegraded = false;
+        boolean forceHome = boolParam(body, uri, "force_home", false);
         if (goHome) {
-            JSONObject payload = new JSONObject();
-            payload.put("action", "key");
-            payload.put("key", "home");
-            JSONObject step = VscreenManager.input(context, display, payload);
-            if (step == null || !step.optBoolean("ok", false)) {
-                return step != null ? step : Json.error("core_unreachable");
+            boolean degradedNoOwnFocus = false;
+            try {
+                JSONObject st = VscreenManager.status(context, display, true);
+                if (st != null && st.optBoolean("active", false)) {
+                    degradedNoOwnFocus = st.optBoolean("degraded_fallback", false)
+                            || !st.optBoolean("own_focus", false);
+                }
+            } catch (Throwable ignored) {
             }
-            homeSent = true;
+            if (degradedNoOwnFocus && !forceHome) {
+                homeSkippedDegraded = true;
+            } else {
+                JSONObject payload = new JSONObject();
+                payload.put("action", "key");
+                payload.put("key", "home");
+                JSONObject step = VscreenManager.input(context, display, payload);
+                if (step == null || !step.optBoolean("ok", false)) {
+                    return step != null ? step : Json.error("core_unreachable");
+                }
+                homeSent = true;
+            }
         }
         SnapshotCache.clear(display);
         DroidAccessibilityService.invalidateRequestScope();
@@ -2975,6 +3351,10 @@ public final class HttpServer {
         result.put("display", display);
         result.put("back_sent", backSent);
         result.put("home_sent", homeSent);
+        if (homeSkippedDegraded) {
+            result.put("home_skipped_degraded", true);
+            result.put("hint", "当前虚拟屏未启用独立焦点(OWN_FOCUS)，已跳过 KEYCODE_HOME 以防误切主屏；如需强制发送请传 force_home=true");
+        }
         DroidAccessibilityService service = DroidAccessibilityService.getInstance();
         if (service != null && wantsObserve(observeMode)) {
             return attachObserve(service, display, observeMode, norm, result, false, 0L, "");
@@ -3028,6 +3408,78 @@ public final class HttpServer {
         return DroidHandImeService.ImeLeaseManager.releaseLease(context);
     }
 
+    private JSONObject policyStatus() throws JSONException {
+        JSONObject policy = ProtectedPackages.exportPolicyJson(context);
+        policy.put("auto_approve_relaunch", SafetyPolicy.isAutoApproveRelaunch(context));
+        policy.put("control_lease_required", SafetyPolicy.isControlLeaseRequired(context));
+        policy.put("kill_switch", SafetyPolicy.isKillSwitchActive());
+        policy.put("kill_switch_remote_unlock", false);
+        try {
+            VscreenManager.CoreResponse coreResp = VscreenManager.request(
+                    context, "GET", "/policy", null, 1200);
+            if (coreResp != null && coreResp.code == 200) {
+                JSONObject corePolicy = VscreenManager.parse(coreResp, "core_unreachable");
+                if (corePolicy != null && corePolicy.optBoolean("ok", false)) {
+                    policy.put("core_policy_synced", corePolicy.optBoolean("runtime_synced", false));
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return policy;
+    }
+
+    private JSONObject leaseAcquire(Uri uri, JSONObject body) {
+        String purpose = param(body, uri, "purpose");
+        return SafetyPolicy.acquireControlLease(context, purpose);
+    }
+
+    private JSONObject leaseRelease(Map<String, String> headers, Uri uri, JSONObject body) {
+        String supplied = readLeaseToken(headers, body, uri);
+        return SafetyPolicy.releaseControlLease(supplied);
+    }
+
+    private static String readLeaseToken(Map<String, String> headers, JSONObject body, Uri uri) {
+        if (headers != null) {
+            String headerVal = headers.get("x-droidhand-lease");
+            if (headerVal != null && !headerVal.trim().isEmpty()) {
+                return headerVal.trim();
+            }
+        }
+        String bodyVal = param(body, uri, "lease_token");
+        return bodyVal == null ? "" : bodyVal.trim();
+    }
+
+    private static boolean isLeaseControlledWriteRoute(String path) {
+        if (path == null) {
+            return false;
+        }
+        switch (path) {
+            case "/app/launch":
+            case "/app/shortcut":
+            case "/intent/start":
+            case "/intent/share":
+            case "/screen/tap":
+            case "/screen/longpress":
+            case "/screen/input":
+            case "/screen/blind_input":
+            case "/screen/swipe":
+            case "/screen/scroll":
+            case "/screen/pinch":
+            case "/screen/drag":
+            case "/screen/key":
+            case "/screen/batch":
+            case "/clipboard":
+            case "/notifications/reply":
+            case "/vscreen/clear":
+            case "/vscreen/create":
+            case "/vscreen/slot/create":
+            case "/vscreen/slot/idle":
+                return true;
+            default:
+                return false;
+        }
+    }
+
     // ------------------------------------------------------------------
     // 闭环观测与安全确认辅助
     // ------------------------------------------------------------------
@@ -3077,7 +3529,8 @@ public final class HttpServer {
         String err = result.optString("error", "");
         if ("dry_run_preview".equals(err)
                 || "confirmation_required".equals(err)
-                || "kill_switch_active".equals(err)) {
+                || "kill_switch_active".equals(err)
+                || "foreground_package_changed".equals(err)) {
             return result;
         }
         JSONObject obs = service.buildObservePayload(
@@ -3201,6 +3654,9 @@ public final class HttpServer {
 
     private static String readObserveMode(JSONObject body, Uri uri) {
         String mode = param(body, uri, "observe").trim().toLowerCase(Locale.ROOT);
+        if ("tree".equals(mode)) {
+            return "full";
+        }
         return mode.isEmpty() ? "none" : mode;
     }
 

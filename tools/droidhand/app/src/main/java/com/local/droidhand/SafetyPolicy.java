@@ -1,5 +1,7 @@
 package com.local.droidhand;
 
+import android.content.Context;
+import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
@@ -30,12 +32,24 @@ import java.util.regex.Pattern;
 final class SafetyPolicy {
 
     static final long CONFIRM_TOKEN_TTL_MS = 30_000L;
+    static final long CONTROL_LEASE_IDLE_TTL_MS = 5 * 60 * 1000L;
     static final int MAX_TOKEN_CACHE_SIZE = 32;
+    static final String KEY_AUTO_APPROVE_RELAUNCH = "vscreen_auto_approve_relaunch";
+    static final String KEY_CONTROL_LEASE_REQUIRED = "control_lease_required";
     private static final int PREVIEW_MAX_DIM = 768;
     private static final int PREVIEW_JPEG_QUALITY = 65;
 
     private static final AtomicBoolean KILL_SWITCH = new AtomicBoolean(false);
     private static volatile Runnable killSwitchListener;
+
+    private static final Object LEASE_LOCK = new Object();
+    private static String activeLeaseToken;
+    private static String activeLeasePurpose = "";
+    private static long activeLeaseCreatedMs;
+    private static long activeLeaseLastActivityMs;
+    private static long activeLeaseExpiresMs;
+    private static String lastRevokedLeaseToken;
+    private static String lastLeaseRevokeReason = "";
 
     private static final Object TOKEN_LOCK = new Object();
     private static final LinkedHashMap<String, ConfirmEntry> TOKEN_CACHE =
@@ -82,6 +96,9 @@ final class SafetyPolicy {
 
     static void setKillSwitchActive(boolean active) {
         KILL_SWITCH.set(active);
+        if (active) {
+            revokeControlLease("kill_switch");
+        }
         notifyKillSwitchListener();
     }
 
@@ -94,8 +111,223 @@ final class SafetyPolicy {
                 break;
             }
         }
+        if (next) {
+            revokeControlLease("kill_switch");
+        }
         notifyKillSwitchListener();
         return next;
+    }
+
+    static boolean isAutoApproveRelaunch(Context ctx) {
+        if (ctx == null) {
+            return false;
+        }
+        try {
+            SharedPreferences prefs = ctx.getSharedPreferences(
+                    MainActivity.PREFS, Context.MODE_PRIVATE);
+            return prefs != null && prefs.getBoolean(KEY_AUTO_APPROVE_RELAUNCH, false);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static boolean setAutoApproveRelaunch(Context ctx, boolean enabled) {
+        if (ctx == null) {
+            return false;
+        }
+        try {
+            SharedPreferences prefs = ctx.getSharedPreferences(
+                    MainActivity.PREFS, Context.MODE_PRIVATE);
+            return prefs != null
+                    && prefs.edit().putBoolean(KEY_AUTO_APPROVE_RELAUNCH, enabled).commit();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static boolean isControlLeaseRequired(Context ctx) {
+        if (ctx == null) {
+            return false;
+        }
+        try {
+            SharedPreferences prefs = ctx.getSharedPreferences(
+                    MainActivity.PREFS, Context.MODE_PRIVATE);
+            return prefs != null && prefs.getBoolean(KEY_CONTROL_LEASE_REQUIRED, false);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static boolean setControlLeaseRequired(Context ctx, boolean enabled) {
+        if (ctx == null) {
+            return false;
+        }
+        try {
+            SharedPreferences prefs = ctx.getSharedPreferences(
+                    MainActivity.PREFS, Context.MODE_PRIVATE);
+            return prefs != null
+                    && prefs.edit().putBoolean(KEY_CONTROL_LEASE_REQUIRED, enabled).commit();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** 申请一段带空闲超时的控制租约；急停状态下拒绝签发。 */
+    static JSONObject acquireControlLease(Context ctx, String purpose) {
+        if (isKillSwitchActive()) {
+            return Json.error("kill_switch_active");
+        }
+        byte[] raw = new byte[16];
+        RANDOM.nextBytes(raw);
+        String token = toHex(raw);
+        String cleanPurpose = purpose == null ? "" : purpose.trim();
+        if (cleanPurpose.length() > 160) {
+            cleanPurpose = cleanPurpose.substring(0, 160);
+        }
+        long now = SystemClock.elapsedRealtime();
+        synchronized (LEASE_LOCK) {
+            activeLeaseToken = token;
+            activeLeasePurpose = cleanPurpose;
+            activeLeaseCreatedMs = now;
+            activeLeaseLastActivityMs = now;
+            activeLeaseExpiresMs = now + CONTROL_LEASE_IDLE_TTL_MS;
+            lastRevokedLeaseToken = null;
+            lastLeaseRevokeReason = "";
+        }
+        JSONObject res = Json.ok();
+        Json.put(res, "lease_token", token);
+        Json.put(res, "purpose", cleanPurpose);
+        Json.put(res, "ttl_ms", CONTROL_LEASE_IDLE_TTL_MS);
+        Json.put(res, "expires_in_ms", CONTROL_LEASE_IDLE_TTL_MS);
+        Json.put(res, "required", isControlLeaseRequired(ctx));
+        return res;
+    }
+
+    static JSONObject releaseControlLease(String token) {
+        String supplied = token == null ? "" : token.trim();
+        boolean released = false;
+        synchronized (LEASE_LOCK) {
+            expireLeaseLocked(SystemClock.elapsedRealtime());
+            if (activeLeaseToken != null
+                    && (supplied.isEmpty() || constantTimeEquals(activeLeaseToken, supplied))) {
+                lastRevokedLeaseToken = activeLeaseToken;
+                lastLeaseRevokeReason = "released";
+                activeLeaseToken = null;
+                activeLeasePurpose = "";
+                activeLeaseExpiresMs = 0L;
+                released = true;
+            }
+        }
+        JSONObject res = Json.ok();
+        Json.put(res, "released", released);
+        return res;
+    }
+
+    /** 用户一键接管或触发急停时立即吊销当前租约。 */
+    static void revokeControlLease(String reason) {
+        String cleanReason = (reason == null || reason.trim().isEmpty())
+                ? "user_takeover" : reason.trim();
+        synchronized (LEASE_LOCK) {
+            if (activeLeaseToken != null) {
+                lastRevokedLeaseToken = activeLeaseToken;
+                activeLeaseToken = null;
+            }
+            activeLeasePurpose = "";
+            activeLeaseExpiresMs = 0L;
+            lastLeaseRevokeReason = cleanReason;
+        }
+    }
+
+    /**
+     * 校验写操作的控制租约：
+     * - 返回 null 表示放行（同时自动续期）；
+     * - 若用户开启了「严格租约模式」且未携带有效 lease_token，或携带了已被吊销/过期/不匹配的 token，则返回 409 错误对象。
+     */
+    static JSONObject checkControlLease(Context ctx, String suppliedToken) {
+        String tok = suppliedToken == null ? "" : suppliedToken.trim();
+        boolean required = isControlLeaseRequired(ctx);
+        long now = SystemClock.elapsedRealtime();
+        synchronized (LEASE_LOCK) {
+            expireLeaseLocked(now);
+            if (tok.isEmpty()) {
+                if (!required) {
+                    if (activeLeaseToken != null) {
+                        activeLeaseLastActivityMs = now;
+                        activeLeaseExpiresMs = now + CONTROL_LEASE_IDLE_TTL_MS;
+                    }
+                    return null;
+                }
+                JSONObject err = Json.error("control_lease_required");
+                Json.put(err, "required", true);
+                Json.put(err, "hint", "已开启严格控制租约模式，请先调用 POST /lease/acquire 获取 lease_token 并随写操作传入");
+                return err;
+            }
+            if (activeLeaseToken != null && constantTimeEquals(activeLeaseToken, tok)) {
+                activeLeaseLastActivityMs = now;
+                activeLeaseExpiresMs = now + CONTROL_LEASE_IDLE_TTL_MS;
+                return null;
+            }
+            if (lastRevokedLeaseToken != null && constantTimeEquals(lastRevokedLeaseToken, tok)) {
+                boolean expired = "expired".equals(lastLeaseRevokeReason);
+                JSONObject err = Json.error(expired
+                        ? "control_lease_expired" : "control_lease_revoked");
+                Json.put(err, "reason", lastLeaseRevokeReason);
+                Json.put(err, "hint", expired
+                        ? "控制租约已空闲过期，请重新申请 lease_token"
+                        : "控制租约已被用户接管或急停吊销，请确认安全后再重新申请");
+                return err;
+            }
+            JSONObject err = Json.error(activeLeaseToken != null
+                    ? "control_lease_mismatch" : "control_lease_expired");
+            Json.put(err, "reason", activeLeaseToken != null ? "mismatch" : lastLeaseRevokeReason);
+            Json.put(err, "hint", "无效或已失效的 lease_token，请调用 POST /lease/acquire 重新获取");
+            return err;
+        }
+    }
+
+    static JSONObject leaseStatusJson(Context ctx) {
+        long now = SystemClock.elapsedRealtime();
+        boolean active;
+        String purpose;
+        long remainingMs;
+        long ageMs;
+        String revokeReason;
+        synchronized (LEASE_LOCK) {
+            expireLeaseLocked(now);
+            active = activeLeaseToken != null;
+            purpose = activeLeasePurpose;
+            remainingMs = active ? Math.max(0L, activeLeaseExpiresMs - now) : 0L;
+            ageMs = active ? Math.max(0L, now - activeLeaseCreatedMs) : 0L;
+            revokeReason = lastLeaseRevokeReason;
+        }
+        JSONObject res = Json.ok();
+        Json.put(res, "active", active);
+        Json.put(res, "required", isControlLeaseRequired(ctx));
+        Json.put(res, "purpose", purpose);
+        Json.put(res, "remaining_ms", remainingMs);
+        Json.put(res, "age_ms", ageMs);
+        Json.put(res, "ttl_ms", CONTROL_LEASE_IDLE_TTL_MS);
+        Json.put(res, "last_revoke_reason", revokeReason);
+        return res;
+    }
+
+    private static void expireLeaseLocked(long now) {
+        if (activeLeaseToken != null && now > activeLeaseExpiresMs) {
+            lastRevokedLeaseToken = activeLeaseToken;
+            lastLeaseRevokeReason = "expired";
+            activeLeaseToken = null;
+            activeLeasePurpose = "";
+            activeLeaseExpiresMs = 0L;
+        }
+    }
+
+    private static boolean constantTimeEquals(String a, String b) {
+        if (a == null || b == null) {
+            return false;
+        }
+        return MessageDigest.isEqual(
+                a.getBytes(StandardCharsets.UTF_8),
+                b.getBytes(StandardCharsets.UTF_8));
     }
 
     static void setKillSwitchListener(Runnable listener) {
