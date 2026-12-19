@@ -18,7 +18,9 @@ import java.util.Set;
 /**
  * 共享安全包名策略：
  * - PROTECTED_PACKAGES：支付、网银、2FA、密码管理器、系统权限/安装器/VPN/凭据授权界面（与 hachimia/A11y.java 对齐）。
- * - HOST_PACKAGES：宿主应用（ha.chi.neo、ha.chi.mia、cc.codroid、cc.fork.v4），防止自激/跨 App 操控宿主确认框。
+ * - HOST_PACKAGES：宿主应用（ha.chi.neo、ha.chi.codnexture、ha.chi.mia、cc.codroid、cc.fork.v4），防止自激/跨 App 操控宿主确认框。
+ *   注：Android/Java 侧始终默认保护上述全部宿主包（含伴生宿主 ha.chi.neo / ha.chi.codnexture）；
+ *   若需 Java 侧运行期调试开关，统一归入 Stage 5 架构演进，不在 Stage 0 热修中放开。
  * - SYSTEM_BLOCKED_PACKAGES：默认屏蔽的系统窗口（com.android.systemui + 自身包名）。
  * - SharedPreferences（MainActivity.PREFS）支持：
  *   1) 增量黑名单（extra_protected_packages / extra_blocked_packages），不可移除内置受保护包或宿主包；
@@ -99,6 +101,7 @@ final class ProtectedPackages {
     static final Set<String> HOST_PACKAGES = Collections.unmodifiableSet(
             new HashSet<>(Arrays.asList(
                     "ha.chi.neo",
+                    "ha.chi.codnexture",
                     "ha.chi.mia",
                     "cc.codroid",
                     "cc.fork.v4"

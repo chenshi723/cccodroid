@@ -1001,7 +1001,14 @@ def cmd_launch(client: Client, args) -> int:
     return 0
 
 
-UIA_HOST_PACKAGES = frozenset({"ha.chi.mia", "cc.codroid", "cc.fork.v4"})
+COMPANION_HOST_PACKAGES = frozenset({"ha.chi.neo", "ha.chi.codnexture"})
+UIA_HOST_PACKAGES = frozenset({
+    "ha.chi.neo",
+    "ha.chi.codnexture",
+    "ha.chi.mia",
+    "cc.codroid",
+    "cc.fork.v4",
+})
 UIA_SYSTEM_BLOCKED_PACKAGES = frozenset({"com.local.droidhand", "com.android.systemui"})
 UIA_BLOCKED_PACKAGES = set(UIA_HOST_PACKAGES | UIA_SYSTEM_BLOCKED_PACKAGES)
 UIA_PROTECTED_PACKAGES = frozenset({
@@ -1036,8 +1043,20 @@ def is_protected_package(pkg: str) -> bool:
     return pkg in UIA_PROTECTED_PACKAGES or pkg.startswith("keepass2android.")
 
 
+def _allow_companion_hosts() -> bool:
+    return os.environ.get("DROIDHAND_ALLOW_COMPANION_HOSTS", "").strip() == "1"
+
+
 def is_host_package(pkg: str) -> bool:
-    return bool(pkg and pkg in UIA_HOST_PACKAGES)
+    if not pkg or pkg not in UIA_HOST_PACKAGES:
+        return False
+    if _allow_companion_hosts() and pkg in COMPANION_HOST_PACKAGES:
+        return False
+    return True
+
+
+def _is_uia_blocked_package(pkg: str) -> bool:
+    return bool(pkg and (is_host_package(pkg) or pkg in UIA_SYSTEM_BLOCKED_PACKAGES))
 
 
 def parse_uia_bounds(value: str):
@@ -1130,7 +1149,7 @@ def uia_tree(package_filter: str = "", raw: bool = False, limit: int = 400) -> d
             if pkg != package_filter:
                 continue
         elif not raw:
-            if pkg in UIA_BLOCKED_PACKAGES:
+            if _is_uia_blocked_package(pkg):
                 continue
             if any(hint in pkg.lower() for hint in UIA_IME_HINTS):
                 continue
@@ -1198,7 +1217,7 @@ def uia_tree(package_filter: str = "", raw: bool = False, limit: int = 400) -> d
 
     took_ms = int((time.monotonic() - started) * 1000)
     if not nodes:
-        only_own = all_packages and all(p in UIA_BLOCKED_PACKAGES
+        only_own = all_packages and all(_is_uia_blocked_package(p)
                                         or any(h in p.lower() for h in UIA_IME_HINTS)
                                         for p in all_packages)
         result = {"ok": False,

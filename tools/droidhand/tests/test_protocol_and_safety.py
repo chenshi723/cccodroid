@@ -1,21 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
 import importlib.util
+import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import unittest
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 JAVA_DIR = ROOT / "app" / "src" / "main" / "java" / "com" / "local" / "droidhand"
 RES_DIR = ROOT / "app" / "src" / "main" / "res"
+MCP_SCRIPT = ROOT / "droidhand-mcp.mjs"
 A11Y_REF = Path("/data/user/0/ha.chi.mia/files/home/workspace/hachimia/android/java/ha/chi/mia/A11y.java")
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 
 SPEC = importlib.util.spec_from_file_location("droidhand", ROOT / "droidhand.py")
 cli = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(cli)
+
+MEM_SPEC = importlib.util.spec_from_file_location("app_memory", ROOT / "app_memory.py")
+app_memory = importlib.util.module_from_spec(MEM_SPEC)
+MEM_SPEC.loader.exec_module(app_memory)
 
 
 def _extract_java_string_set(java_source: str, field_name: str) -> set[str]:
@@ -30,19 +38,54 @@ def _extract_java_string_set(java_source: str, field_name: str) -> set[str]:
     return set(re.findall(r'"([^"]+)"', block))
 
 
+def _extract_js_string_set(js_source: str, field_name: str) -> set[str]:
+    pattern = re.compile(
+        rf"\bconst\s+{re.escape(field_name)}\s*=\s*new\s+Set\(\[(.*?)\]\)",
+        re.DOTALL,
+    )
+    match = pattern.search(js_source)
+    if not match:
+        raise AssertionError(f"could not locate {field_name} new Set([...]) block")
+    block = re.sub(r"//[^\n]*", "", match.group(1))
+    return set(re.findall(r'"([^"]+)"', block))
+
+
 class ProtocolAndSafetyTests(unittest.TestCase):
     def test_protected_packages_parity_with_a11y_and_host_packages(self):
         pp_src = (JAVA_DIR / "ProtectedPackages.java").read_text(encoding="utf-8")
+        mcp_src = MCP_SCRIPT.read_text(encoding="utf-8")
         java_protected = _extract_java_string_set(pp_src, "PROTECTED_PACKAGES")
         java_host = _extract_java_string_set(pp_src, "HOST_PACKAGES")
+        mcp_host = _extract_js_string_set(mcp_src, "HOST_PACKAGES")
 
-        expected_hosts = {"ha.chi.mia", "cc.codroid", "cc.fork.v4"}
+        expected_hosts = {
+            "ha.chi.neo",
+            "ha.chi.codnexture",
+            "ha.chi.mia",
+            "cc.codroid",
+            "cc.fork.v4",
+        }
         self.assertEqual(java_host, expected_hosts)
         self.assertEqual(set(cli.UIA_HOST_PACKAGES), expected_hosts)
+        self.assertEqual(set(app_memory.HOST_PACKAGES), expected_hosts)
+        self.assertEqual(mcp_host, expected_hosts)
         self.assertEqual(set(cli.UIA_PROTECTED_PACKAGES), java_protected)
         self.assertEqual(len(java_protected), 55)
         self.assertIn('KEEPASS2ANDROID_PREFIX = "keepass2android."', pp_src)
         self.assertTrue(cli.is_protected_package("keepass2android.keepass2android"))
+
+        # MCP config & app_memory candidate paths include both ha.chi.neo and ha.chi.codnexture
+        for expected_path in (
+            "/data/data/ha.chi.neo/files/home/.config/droidhand/config.json",
+            "/data/user/0/ha.chi.neo/files/home/.config/droidhand/config.json",
+            "/data/data/ha.chi.codnexture/files/home/.config/droidhand/config.json",
+            "/data/user/0/ha.chi.codnexture/files/home/.config/droidhand/config.json",
+            "/data/data/ha.chi.neo/files/home/.config/droidhand/app_memory.json",
+            "/data/user/0/ha.chi.neo/files/home/.config/droidhand/app_memory.json",
+            "/data/data/ha.chi.codnexture/files/home/.config/droidhand/app_memory.json",
+            "/data/user/0/ha.chi.codnexture/files/home/.config/droidhand/app_memory.json",
+        ):
+            self.assertIn(expected_path, mcp_src)
 
         if A11Y_REF.exists():
             a11y_src = A11Y_REF.read_text(encoding="utf-8")
@@ -61,6 +104,102 @@ class ProtocolAndSafetyTests(unittest.TestCase):
             "static boolean isKeyAllowedOnProtected(String key)",
         ):
             self.assertIn(sig, pp_src)
+
+    def test_companion_host_default_protection_and_opt_in_env_override(self):
+        companion_hosts = ("ha.chi.neo", "ha.chi.codnexture")
+        always_blocked = (
+            "ha.chi.mia",
+            "cc.codroid",
+            "cc.fork.v4",
+            "com.eg.android.AlipayGphone",
+            "keepass2android.keepass2android",
+            "com.local.droidhand",
+            "com.android.systemui",
+        )
+
+        # Default (unset) and non-"1" values keep companion hosts strictly protected
+        for env_val in (None, "", "0", "false", "true"):
+            clean_env = dict(os.environ)
+            if env_val is None:
+                clean_env.pop("DROIDHAND_ALLOW_COMPANION_HOSTS", None)
+            else:
+                clean_env["DROIDHAND_ALLOW_COMPANION_HOSTS"] = env_val
+            with patch.dict(os.environ, clean_env, clear=True):
+                for pkg in companion_hosts:
+                    self.assertTrue(cli.is_host_package(pkg), f"cli should block {pkg} for {env_val!r}")
+                    self.assertTrue(app_memory.is_protected_or_host(pkg), f"app_memory should block {pkg} for {env_val!r}")
+
+        # Explicit opt-in DROIDHAND_ALLOW_COMPANION_HOSTS=1 relaxes ONLY companion hosts in Python/JS layer
+        with patch.dict(os.environ, {"DROIDHAND_ALLOW_COMPANION_HOSTS": "1"}):
+            for pkg in companion_hosts:
+                self.assertFalse(cli.is_host_package(pkg))
+                self.assertFalse(app_memory.is_protected_or_host(pkg))
+            for pkg in ("ha.chi.mia", "cc.codroid", "cc.fork.v4"):
+                self.assertTrue(cli.is_host_package(pkg))
+            for pkg in always_blocked:
+                self.assertTrue(app_memory.is_protected_or_host(pkg))
+
+        # Verify MCP stdio server enforces default protection and honors explicit opt-in only for companion hosts
+        with tempfile.TemporaryDirectory() as directory:
+            mem_path = Path(directory) / "app_memory.json"
+            cfg_path = Path(directory) / "config.json"
+            cfg_path.write_text(json.dumps({"url": "http://127.0.0.1:18765", "token": "tok"}), encoding="utf-8")
+
+            def run_mcp(allow_companion: bool):
+                env = dict(os.environ, DROIDHAND_CONFIG=str(cfg_path), DROIDHAND_APP_MEMORY=str(mem_path))
+                env.pop("DROIDHAND_URL", None)
+                env.pop("DROIDHAND_TOKEN", None)
+                if allow_companion:
+                    env["DROIDHAND_ALLOW_COMPANION_HOSTS"] = "1"
+                else:
+                    env.pop("DROIDHAND_ALLOW_COMPANION_HOSTS", None)
+                reqs = [
+                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+                    {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                        "name": "dh_manage",
+                        "arguments": {"op": "memory_record", "package": "ha.chi.codnexture", "text": "companion debug hint"},
+                    }},
+                    {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                        "name": "dh_manage",
+                        "arguments": {"op": "memory_record", "package": "ha.chi.neo", "text": "companion debug hint"},
+                    }},
+                    {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                        "name": "dh_manage",
+                        "arguments": {"op": "memory_record", "package": "ha.chi.mia", "text": "must stay blocked"},
+                    }},
+                    {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+                        "name": "dh_manage",
+                        "arguments": {"op": "memory_record", "package": "com.eg.android.AlipayGphone", "text": "must stay blocked"},
+                    }},
+                ]
+                proc = subprocess.run(
+                    ["node", str(MCP_SCRIPT)],
+                    input="\n".join(json.dumps(r) for r in reqs) + "\n",
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                return {
+                    obj["id"]: obj
+                    for obj in (json.loads(line) for line in proc.stdout.splitlines() if line.strip())
+                    if "id" in obj
+                }
+
+            default_res = run_mcp(allow_companion=False)
+            for rid in (2, 3, 4, 5):
+                self.assertTrue(default_res[rid]["result"]["isError"], f"default mode should block id={rid}")
+                self.assertIn("protected_package_blocked", default_res[rid]["result"]["content"][0]["text"])
+
+            opt_in_res = run_mcp(allow_companion=True)
+            self.assertFalse(opt_in_res[2]["result"]["isError"])
+            self.assertFalse(opt_in_res[3]["result"]["isError"])
+            self.assertTrue(opt_in_res[4]["result"]["isError"])
+            self.assertIn("protected_package_blocked", opt_in_res[4]["result"]["content"][0]["text"])
+            self.assertTrue(opt_in_res[5]["result"]["isError"])
+            self.assertIn("protected_package_blocked", opt_in_res[5]["result"]["content"][0]["text"])
 
     def test_accessibility_service_config_omits_window_content_changed(self):
         cfg_path = RES_DIR / "xml" / "accessibility_service_config.xml"

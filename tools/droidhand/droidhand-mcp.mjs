@@ -96,8 +96,14 @@ const PROTECTED_PACKAGES = new Set([
   "com.kunzisoft.keepass.libre",
 ]);
 
+const COMPANION_HOST_PACKAGES = new Set([
+  "ha.chi.neo",
+  "ha.chi.codnexture",
+]);
+
 const HOST_PACKAGES = new Set([
   "ha.chi.neo",
+  "ha.chi.codnexture",
   "ha.chi.mia",
   "cc.codroid",
   "cc.fork.v4",
@@ -107,6 +113,10 @@ const SYSTEM_BLOCKED_PACKAGES = new Set([
   "com.local.droidhand",
   "com.android.systemui",
 ]);
+
+function allowCompanionHosts() {
+  return String(process.env.DROIDHAND_ALLOW_COMPANION_HOSTS || "").trim() === "1";
+}
 
 function normalizePkg(pkg) {
   return typeof pkg === "string" ? pkg.trim() : "";
@@ -120,7 +130,9 @@ function isProtectedPackage(pkg) {
 
 function isHostPackage(pkg) {
   const p = normalizePkg(pkg);
-  return Boolean(p && HOST_PACKAGES.has(p));
+  if (!p || !HOST_PACKAGES.has(p)) return false;
+  if (allowCompanionHosts() && COMPANION_HOST_PACKAGES.has(p)) return false;
+  return true;
 }
 
 function isProtectedOrBlocked(pkg) {
@@ -145,6 +157,8 @@ function candidateConfigPaths() {
   paths.push(
     "/data/data/ha.chi.neo/files/home/.config/droidhand/config.json",
     "/data/user/0/ha.chi.neo/files/home/.config/droidhand/config.json",
+    "/data/data/ha.chi.codnexture/files/home/.config/droidhand/config.json",
+    "/data/user/0/ha.chi.codnexture/files/home/.config/droidhand/config.json",
     "/data/data/ha.chi.mia/files/home/.config/droidhand/config.json",
     "/data/user/0/ha.chi.mia/files/home/.config/droidhand/config.json",
     "/data/data/com.termux/files/home/.config/droidhand/config.json",
@@ -468,6 +482,8 @@ function candidateAppMemoryPaths() {
     paths.push(
       "/data/data/ha.chi.neo/files/home/.config/droidhand/app_memory.json",
       "/data/user/0/ha.chi.neo/files/home/.config/droidhand/app_memory.json",
+      "/data/data/ha.chi.codnexture/files/home/.config/droidhand/app_memory.json",
+      "/data/user/0/ha.chi.codnexture/files/home/.config/droidhand/app_memory.json",
       "/data/data/ha.chi.mia/files/home/.config/droidhand/app_memory.json",
       "/data/user/0/ha.chi.mia/files/home/.config/droidhand/app_memory.json",
       "/data/data/com.termux/files/home/.config/droidhand/app_memory.json",

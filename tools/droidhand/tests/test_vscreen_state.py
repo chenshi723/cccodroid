@@ -308,26 +308,45 @@ class VscreenStateTests(unittest.TestCase):
         self.assertFalse(res_prot["ok"])
         self.assertEqual(res_prot["error"], "protected_package_blocked")
 
-        # Host packages (ha.chi.mia, cc.codroid, cc.fork.v4) are excluded even with raw=True or --package
+        # Host packages (ha.chi.neo, ha.chi.codnexture, ha.chi.mia, cc.codroid, cc.fork.v4)
+        # are excluded by default even with raw=True or --package
         host_and_app_xml = (
             b"<hierarchy rotation='0'>"
-            b"<node package='ha.chi.mia' text='Host Secret' bounds='[0,0][100,100]' clickable='true'/>"
-            b"<node package='cc.codroid' text='Codroid' bounds='[0,100][100,200]' clickable='true'/>"
-            b"<node package='cc.fork.v4' text='Fork' bounds='[0,200][100,300]' clickable='true'/>"
+            b"<node package='ha.chi.neo' text='Neo Secret' bounds='[0,0][100,60]' clickable='true'/>"
+            b"<node package='ha.chi.codnexture' text='Codnexture Secret' bounds='[0,60][100,120]' clickable='true'/>"
+            b"<node package='ha.chi.mia' text='Host Secret' bounds='[0,120][100,180]' clickable='true'/>"
+            b"<node package='cc.codroid' text='Codroid' bounds='[0,180][100,240]' clickable='true'/>"
+            b"<node package='cc.fork.v4' text='Fork' bounds='[0,240][100,300]' clickable='true'/>"
             b"<node package='com.example.app' text='Visible Button' bounds='[0,300][200,400]' clickable='true'/>"
             b"</hierarchy>"
         )
-        with patch.object(cli.shutil, "which", return_value="/bin/priv"), \
+        clean_env = dict(os.environ)
+        clean_env.pop("DROIDHAND_ALLOW_COMPANION_HOSTS", None)
+        with patch.dict(os.environ, clean_env, clear=True), \
+             patch.object(cli.shutil, "which", return_value="/bin/priv"), \
              patch.object(cli.subprocess, "run", side_effect=run_with_xml(host_and_app_xml)):
             res_raw = cli.uia_tree(raw=True)
         self.assertTrue(res_raw["ok"])
         self.assertEqual([n["pkg"] for n in res_raw["nodes"]], ["com.example.app"])
         self.assertEqual(res_raw["packages"], ["com.example.app"])
 
-        with patch.object(cli.shutil, "which", return_value="/bin/priv"), \
+        for blocked_host in ("ha.chi.neo", "ha.chi.codnexture", "ha.chi.mia"):
+            with patch.dict(os.environ, clean_env, clear=True), \
+                 patch.object(cli.shutil, "which", return_value="/bin/priv"), \
+                 patch.object(cli.subprocess, "run", side_effect=run_with_xml(host_and_app_xml)):
+                res_host_pkg = cli.uia_tree(package_filter=blocked_host, raw=True)
+            self.assertFalse(res_host_pkg["ok"], f"{blocked_host} should be blocked by default")
+
+        # Explicit opt-in allows companion hosts while non-companion hosts remain excluded
+        with patch.dict(os.environ, {"DROIDHAND_ALLOW_COMPANION_HOSTS": "1"}), \
+             patch.object(cli.shutil, "which", return_value="/bin/priv"), \
              patch.object(cli.subprocess, "run", side_effect=run_with_xml(host_and_app_xml)):
-            res_host_pkg = cli.uia_tree(package_filter="ha.chi.mia", raw=True)
-        self.assertFalse(res_host_pkg["ok"])
+            res_opt_in = cli.uia_tree(raw=False)
+        self.assertTrue(res_opt_in["ok"])
+        self.assertEqual(
+            [n["pkg"] for n in res_opt_in["nodes"]],
+            ["ha.chi.neo", "ha.chi.codnexture", "com.example.app"],
+        )
 
     def test_cmd_tree_fallback_uia_preserves_valid_primary_nodes_on_uia_failure(self):
         primary_tree = {

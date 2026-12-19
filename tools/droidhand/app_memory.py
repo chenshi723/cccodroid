@@ -5,7 +5,7 @@
 - 仅持久化非受保护、非宿主应用的结构化导航提示（profile、whitelisted deeplinks、
   versionCode 绑定的自愈配方 recipes、skip_texts、hints）。
 - 受保护包（支付/银行/2FA/密码/系统授权，含 keepass2android.*）与宿主包
-  （ha.chi.mia / cc.codroid / cc.fork.v4 / com.local.droidhand / com.android.systemui）
+  （ha.chi.neo / ha.chi.codnexture / ha.chi.mia / cc.codroid / cc.fork.v4 / com.local.droidhand / com.android.systemui）
   严格静默跳过并返回空结果。
 - 严禁存储任何用户输入文本、密码、OTP/验证码、Token 或确认令牌。
 - 使用 fcntl.flock + 0o600 临时文件 + os.replace 保证并发安全与私有权限。
@@ -27,7 +27,14 @@ _INITIAL_DEFAULT_PATH = os.path.join(
 )
 APP_MEMORY_PATH = os.environ.get("DROIDHAND_APP_MEMORY") or _INITIAL_DEFAULT_PATH
 
-HOST_PACKAGES = frozenset({"ha.chi.neo", "ha.chi.mia", "cc.codroid", "cc.fork.v4"})
+COMPANION_HOST_PACKAGES = frozenset({"ha.chi.neo", "ha.chi.codnexture"})
+HOST_PACKAGES = frozenset({
+    "ha.chi.neo",
+    "ha.chi.codnexture",
+    "ha.chi.mia",
+    "cc.codroid",
+    "cc.fork.v4",
+})
 SYSTEM_BLOCKED_PACKAGES = frozenset({"com.local.droidhand", "com.android.systemui"})
 PROTECTED_PACKAGES = frozenset({
     # 系统权限、安装包确认、凭据与 VPN 授权框
@@ -78,16 +85,23 @@ def _resolve_path(path=None) -> str:
     return os.path.expanduser(APP_MEMORY_PATH)
 
 
+def _allow_companion_hosts() -> bool:
+    return os.environ.get("DROIDHAND_ALLOW_COMPANION_HOSTS", "").strip() == "1"
+
+
 def is_protected_or_host(pkg: str) -> bool:
     if not isinstance(pkg, str):
         return False
     cleaned = pkg.strip()
     if not cleaned:
         return False
+    is_host = cleaned in HOST_PACKAGES and not (
+        _allow_companion_hosts() and cleaned in COMPANION_HOST_PACKAGES
+    )
     return (
         cleaned in PROTECTED_PACKAGES
         or cleaned.startswith("keepass2android.")
-        or cleaned in HOST_PACKAGES
+        or is_host
         or cleaned in SYSTEM_BLOCKED_PACKAGES
     )
 

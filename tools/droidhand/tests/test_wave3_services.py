@@ -284,6 +284,8 @@ class Wave3ServicesTests(unittest.TestCase):
                 "com.eg.android.AlipayGphone",
                 "com.icbc",
                 "keepass2android.keepass2android",
+                "ha.chi.neo",
+                "ha.chi.codnexture",
                 "ha.chi.mia",
                 "cc.codroid",
                 "cc.fork.v4",
